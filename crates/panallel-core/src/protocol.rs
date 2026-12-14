@@ -4,7 +4,8 @@
 //! existing field never changes meaning. A breaking change bumps [`PROTOCOL`].
 //!
 //! After a successful `terminal.attach` the connection carries binary frames
-//! (see [`attach`]) instead of JSON.
+//! (see [`attach`]) instead of JSON. After `events.subscribe` it carries
+//! [`Event`] notifications.
 
 use std::collections::BTreeMap;
 
@@ -157,6 +158,65 @@ pub struct TerminalInfo {
     pub attached: u32,
     /// Milliseconds since the Unix epoch.
     pub created_at: u64,
+    /// What the programs in the terminal reported about themselves, parents
+    /// before their children. Empty when they reported nothing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub program_status: Vec<ProgramStatus>,
+}
+
+/// One record a program reported about itself with OSC 7501.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ProgramStatus {
+    /// The record's place in the program's tree of records, such as
+    /// `build/test`. Absent for the main record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    pub state: ProgramState,
+    /// With `blocked`: what the program needs from the user.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<BlockedKind>,
+    /// With `working` or `blocked`: percent done. Absent when unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<u8>,
+    /// A stable name for the program, such as `cargo`, inherited from the
+    /// nearest record above when the record has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app: Option<String>,
+    /// A short label, for programs that report several records.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// One line for people, exactly as the program wrote it. Show it as
+    /// plain text; it is untrusted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub msg: Option<String>,
+    /// When the record took its current state, in milliseconds since the Unix epoch.
+    pub since: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ProgramState {
+    /// At rest, waiting for the user.
+    Idle,
+    /// Busy.
+    Working,
+    /// Finished; the user has not looked at the result yet.
+    Done,
+    /// Cannot go on until the user acts.
+    Blocked,
+    /// Failed and stopped.
+    Error,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum BlockedKind {
+    /// Approve an action.
+    Permission,
+    /// Type an answer.
+    Question,
+    /// Sign in or give a credential.
+    Auth,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize, JsonSchema)]
@@ -243,6 +303,33 @@ pub struct StopParams {
     pub all: Option<bool>,
 }
 
+#[derive(Debug, Default, Serialize, Deserialize, JsonSchema)]
+pub struct SubscribeParams {}
+
+/// A notification on a subscribed connection:
+/// `{"jsonrpc":"2.0","method":"event","params":<event>}`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "event")]
+pub enum Event {
+    /// A terminal was started.
+    #[serde(rename = "terminal.started")]
+    Started { terminal: TerminalInfo },
+    /// Something about a terminal changed: what its programs report, its
+    /// title, its size or the clients attached to it.
+    #[serde(rename = "terminal.changed")]
+    Changed { terminal: TerminalInfo },
+    /// A terminal's program ended.
+    #[serde(rename = "terminal.exited")]
+    Exited { terminal: TerminalInfo },
+    /// A terminal was removed.
+    #[serde(rename = "terminal.removed")]
+    Removed { id: String },
+    /// Events were missed because the client read too slowly: list the
+    /// terminals again.
+    #[serde(rename = "resync")]
+    Resync,
+}
+
 /// Payload of an [`attach::EXIT`] frame.
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 pub struct ExitEvent {
@@ -272,6 +359,7 @@ pub fn schema() -> Value {
             "terminal.resize": method::<ResizeParams, Empty>("Change a terminal's size."),
             "terminal.kill": method::<IdParams, Empty>("End a terminal's program and forget the terminal."),
             "terminal.attach": method::<AttachParams, TerminalInfo>("Stream a terminal. After the result the connection carries binary frames."),
+            "events.subscribe": method::<SubscribeParams, Empty>("Receive events. After the result the connection carries `event` notifications."),
             "server.stop": method::<StopParams, Empty>("Stop the server. Terminals keep running unless `all` is set."),
         },
         "attach_frames": {
@@ -284,5 +372,6 @@ pub fn schema() -> Value {
             },
             "exit": schemars::schema_for!(ExitEvent),
         },
+        "event": schemars::schema_for!(Event),
     })
 }

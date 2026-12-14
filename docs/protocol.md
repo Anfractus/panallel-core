@@ -42,7 +42,7 @@ Each message is one line of JSON-RPC 2.0, ended by `\n`. Requests without an
 
 ```json
 {"jsonrpc":"2.0","id":1,"method":"hello","params":{"client":"my-tool"}}
-{"jsonrpc":"2.0","id":1,"result":{"protocol":1,"version":"0.1.0","pid":4242,"features":["attach","labels"]}}
+{"jsonrpc":"2.0","id":1,"result":{"protocol":1,"version":"0.1.0","pid":4242,"features":["attach","labels","status","events"]}}
 ```
 
 **Compatibility rule.** Within a protocol generation, fields are only added,
@@ -62,6 +62,7 @@ not know. A breaking change starts a new generation.
 | `terminal.resize` | `id`, `cols`, `rows` | `{}` |
 | `terminal.kill` | `id` | `{}` |
 | `terminal.attach` | `id`, `cols?`, `rows?` | terminal, then frames |
+| `events.subscribe` | none | `{}`, then events |
 | `server.stop` | `all?` | `{}` |
 
 Without `argv`, `terminal.start` runs the user's shell. Without `cwd` it starts in
@@ -84,12 +85,17 @@ A **terminal** looks like this:
   "status": "running",
   "title": "npm",
   "attached": 1,
-  "created_at": 1765720000000
+  "created_at": 1765720000000,
+  "program_status": [
+    {"state": "working", "app": "npm", "progress": 40, "msg": "Building", "since": 1765720005000}
+  ]
 }
 ```
 
 `status` is `running` or `exited`; an exited terminal also has `exit_code` when
-it is known. Exited terminals stay listed, with their last screen readable,
+it is known. `program_status` lists what the programs in the terminal reported
+about themselves (see [Program status](#program-status)); it is left out when
+they reported nothing. Exited terminals stay listed, with their last screen readable,
 until `terminal.kill` removes them. `terminal.kill` on a running terminal ends
 its program first.
 
@@ -122,6 +128,73 @@ repeated. Several clients can attach to the same terminal; the last resize wins.
 cursor is, and wait for the answer on their input. The server answers every such
 query itself and removes the queries from the output it sends, so a client's
 terminal never answers a second time.
+
+## Events
+
+After a successful `events.subscribe` reply, the connection carries only
+notifications, one per line; use another connection for requests.
+
+```json
+{"jsonrpc":"2.0","method":"event","params":{"event":"terminal.changed","terminal":{"id":"3","...":"..."}}}
+```
+
+| `event` | Fields | When |
+| ------- | ------ | ---- |
+| `terminal.started` | `terminal` | A terminal was started |
+| `terminal.changed` | `terminal` | Its program status, title, size or attached clients changed |
+| `terminal.exited` | `terminal` | Its program ended |
+| `terminal.removed` | `id` | It was removed |
+| `resync` | none | Events were missed: list the terminals again |
+
+Changes are sent in batches, at most about twenty times a second, each with the
+terminal as it is when sent. A client that subscribes first and then lists the
+terminals misses nothing.
+
+## Program status
+
+Programs can tell their terminal what they are doing with OSC 7501, the
+Program Status Protocol: whether they are idle, working, done, blocked on the
+user or failed, how far along they are, and why. A program writes
+
+```
+ESC ] 7501 ; state=working:app=build:progress=40:msg=QnVpbGRpbmc= ESC \
+```
+
+where `msg` and `title` are base64 UTF-8 text, and `id` places the record in a
+tree (`deploy`, `deploy/db`) when a program reports on several things at once.
+Each report replaces its record; `state=clear` removes a record and everything
+below it, or every record when it has no `id`.
+
+The server keeps the records of each terminal and lists them in
+`program_status`, parents before their children, each with the `app` it has or
+inherits. It never reads meaning into `msg` or `title`; show them as plain
+text. The rules that keep the records honest:
+
+- Records of `working` and `blocked` end when the program ends or the shell
+  starts a new prompt (OSC 133 `A`). `done`, `error` and `idle` stay until the
+  program replaces or clears them, or the terminal is reset (`ESC c`).
+- A report with an unknown state, a bad id, text that is not valid base64 UTF-8,
+  a control character, or anything over the protocol's limits changes nothing.
+- A terminal keeps at most 256 records; a new one replaces the one updated
+  least recently.
+- `OSC 7501 ; ?` is answered with `OSC 7501 ; ? ST`: reports are supported.
+- Reports and that question are removed from the output sent to attached
+  clients.
+
+`since` is when the record took its current state, in milliseconds since the
+Unix epoch. After a server restart the records are rebuilt from the output the
+holder kept.
+
+## Programs in a terminal
+
+Every program started in a terminal gets these environment variables:
+
+| Variable | Value |
+| -------- | ----- |
+| `TERM` | `xterm-256color` |
+| `COLORTERM` | `truecolor` |
+| `PANALLEL_CORE_TERMINAL_ID` | The terminal's id |
+| `PANALLEL_CORE_HOME` | The state folder of the server that runs it, so `panallel-core` commands run inside reach the same server |
 
 ## Errors
 

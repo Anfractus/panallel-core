@@ -15,7 +15,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tracing::{error, info, warn};
 
 use crate::frame;
@@ -23,17 +23,22 @@ use crate::holder::{FromHolder, HOLDER_PROTOCOL, HeldTerminal, SpawnSpec, ToHold
 use crate::ipc::{self, BoxStream};
 use crate::paths::Paths;
 use crate::protocol::{
-    AttachParams, Empty, ExitEvent, HelloResult, IdParams, ListParams, ListResult, PROTOCOL,
-    ReadParams, Request, ResizeParams, Response, RpcError, StartParams, StopParams, TerminalInfo,
-    TerminalStatus, WriteParams, attach, error as code,
+    AttachParams, Empty, Event, ExitEvent, HelloResult, IdParams, ListParams, ListResult, PROTOCOL,
+    ReadParams, Request, ResizeParams, Response, RpcError, StartParams, StopParams,
+    SubscribeParams, TerminalInfo, TerminalStatus, WriteParams, attach, error as code,
 };
-use crate::screen::{AttachMsg, Respond, Screen};
+use crate::screen::{AttachMsg, Change, Notify, Respond, Screen};
 
 const DEFAULT_COLS: u16 = 80;
 const DEFAULT_ROWS: u16 = 24;
 const START_TIMEOUT: Duration = Duration::from_secs(15);
 /// Longest request line accepted.
 const MAX_LINE: usize = 8 << 20;
+/// Events a slow subscriber may fall behind before it is told to resync.
+const EVENT_BACKLOG: usize = 1024;
+/// Programs may report many times a second; changes are passed on in batches
+/// at most this often.
+const CHANGE_BATCH: Duration = Duration::from_millis(50);
 
 /// Runs the server in this process until it is stopped.
 pub fn run(paths: &Paths) -> Result<()> {
@@ -64,6 +69,8 @@ struct Entry {
 struct Core {
     terms: Mutex<BTreeMap<u32, Entry>>,
     holder: mpsc::UnboundedSender<Vec<u8>>,
+    events: broadcast::Sender<Event>,
+    changes: mpsc::UnboundedSender<(u32, Change)>,
     pending: Mutex<HashMap<u64, oneshot::Sender<Result<HeldTerminal, String>>>>,
     next_req: AtomicU64,
     stopping: AtomicBool,
@@ -125,9 +132,12 @@ async fn serve(paths: &Paths) -> Result<()> {
         }
     });
     let (stop, mut stopped) = watch::channel(false);
+    let (changes, changes_rx) = mpsc::unbounded_channel();
     let core = Arc::new(Core {
         terms: Mutex::new(BTreeMap::new()),
         holder: holder_tx,
+        events: broadcast::channel(EVENT_BACKLOG).0,
+        changes,
         pending: Mutex::new(HashMap::new()),
         next_req: AtomicU64::new(1),
         stopping: AtomicBool::new(false),
@@ -138,6 +148,7 @@ async fn serve(paths: &Paths) -> Result<()> {
         let history = tails.remove(&held.id).unwrap_or_default();
         core.insert(held, history)?;
     }
+    tokio::spawn(core.clone().forward_changes(changes_rx));
 
     let mut holder_task = {
         let core = core.clone();
@@ -232,13 +243,44 @@ impl Core {
         let respond: Respond = Box::new(move |bytes| {
             let _ = holder.send(frame::encode_with_id(kind::INPUT, id, &bytes));
         });
+        let changes = self.changes.clone();
+        let notify: Notify = Box::new(move |change| {
+            let _ = changes.send((id, change));
+        });
         let exit = held.exited.then_some(held.exit_code);
-        let screen = Screen::spawn(id, held.cols, held.rows, history, exit, respond)?;
+        let screen = Screen::spawn(id, held.cols, held.rows, history, exit, respond, notify)?;
         self.terms
             .lock()
             .unwrap()
             .insert(id, Entry { held, screen });
         Ok(())
+    }
+
+    /// Turns what the screens report into events, in batches.
+    async fn forward_changes(self: Arc<Self>, mut rx: mpsc::UnboundedReceiver<(u32, Change)>) {
+        while let Some((id, change)) = rx.recv().await {
+            let mut batch = BTreeMap::from([(id, change)]);
+            while let Ok((id, change)) = rx.try_recv() {
+                let seen = batch.entry(id).or_insert(change);
+                *seen = (*seen).max(change);
+            }
+            // Events are sent under the lock that adds and removes terminals, so
+            // a terminal is never announced again after it was removed.
+            {
+                let terms = self.terms.lock().unwrap();
+                for (id, change) in batch {
+                    let Some(entry) = terms.get(&id) else {
+                        continue;
+                    };
+                    let terminal = info_of(entry);
+                    let _ = self.events.send(match change {
+                        Change::Live => Event::Changed { terminal },
+                        Change::Exited => Event::Exited { terminal },
+                    });
+                }
+            }
+            tokio::time::sleep(CHANGE_BATCH).await;
+        }
     }
 
     fn to_holder(&self, msg: &ToHolder) {
@@ -261,12 +303,21 @@ impl Core {
                 }
                 kind::CONTROL => match serde_json::from_slice::<FromHolder>(&frame.payload)? {
                     FromHolder::Spawned { req, terminal } => {
+                        let id = terminal.id;
                         let result = self
                             .insert(terminal.clone(), Vec::new())
                             .map(|()| terminal)
                             .map_err(|e| format!("{e:#}"));
-                        if let Err(e) = &result {
-                            error!("{e}");
+                        match &result {
+                            Ok(_) => {
+                                let terms = self.terms.lock().unwrap();
+                                if let Some(entry) = terms.get(&id) {
+                                    let _ = self.events.send(Event::Started {
+                                        terminal: info_of(entry),
+                                    });
+                                }
+                            }
+                            Err(e) => error!("{e}"),
                         }
                         self.resolve(req, result);
                     }
@@ -317,6 +368,25 @@ impl Core {
                 }
             };
             let id = request.id.clone();
+            if request.method == "events.subscribe" {
+                match parse::<SubscribeParams>(request.params) {
+                    Ok(_) => {
+                        // Subscribe before replying, so nothing after the reply is missed.
+                        let events = self.events.subscribe();
+                        let reply_id = id.unwrap_or(Value::Null);
+                        if reply(&mut conn, reply_id, to_value(Empty {})).await.is_ok() {
+                            run_events(conn, events).await;
+                        }
+                        return;
+                    }
+                    Err(e) => {
+                        if let Some(id) = id {
+                            let _ = reply(&mut conn, id, Err(e)).await;
+                        }
+                        continue;
+                    }
+                }
+            }
             if request.method == "terminal.attach" {
                 match self.prepare_attach(request.params).await {
                     Ok((term, info, rx)) => {
@@ -350,7 +420,9 @@ impl Core {
                 protocol: PROTOCOL,
                 version: crate::VERSION.to_owned(),
                 pid: std::process::id(),
-                features: vec!["attach".to_owned(), "labels".to_owned()],
+                features: ["attach", "labels", "status", "events"]
+                    .map(str::to_owned)
+                    .to_vec(),
             }),
             "terminal.start" => to_value(self.start(parse(params)?).await?),
             "terminal.list" => {
@@ -497,15 +569,16 @@ impl Core {
         entry.screen.resize(cols, rows);
         drop(terms);
         self.to_holder(&ToHolder::Resize { id, cols, rows });
+        let _ = self.changes.send((id, Change::Live));
     }
 
     fn kill(&self, id: u32) -> RpcResult<()> {
-        let entry = self
-            .terms
-            .lock()
-            .unwrap()
-            .remove(&id)
-            .ok_or_else(|| not_found(id))?;
+        let entry = {
+            let mut terms = self.terms.lock().unwrap();
+            let entry = terms.remove(&id).ok_or_else(|| not_found(id))?;
+            let _ = self.events.send(Event::Removed { id: id.to_string() });
+            entry
+        };
         if !entry.held.exited {
             // Tell attached clients now; the holder reports the end too late
             // for a terminal that is already forgotten.
@@ -608,6 +681,44 @@ fn info_of(entry: &Entry) -> TerminalInfo {
         title: entry.screen.title(),
         attached: entry.screen.attached(),
         created_at: held.created_at,
+        program_status: entry.screen.program_status(),
+    }
+}
+
+/// Sends events over a subscribed connection until the client goes away.
+async fn run_events(conn: BufReader<BoxStream>, mut events: broadcast::Receiver<Event>) {
+    let (mut reader, mut writer) = tokio::io::split(conn);
+    let send = async {
+        loop {
+            let event = match events.recv().await {
+                Ok(event) => event,
+                Err(broadcast::error::RecvError::Lagged(_)) => Event::Resync,
+                Err(broadcast::error::RecvError::Closed) => break,
+            };
+            let message = serde_json::json!({
+                "jsonrpc": "2.0",
+                "method": "event",
+                "params": event,
+            });
+            let mut line = serde_json::to_vec(&message).unwrap_or_default();
+            line.push(b'\n');
+            if writer.write_all(&line).await.is_err() || writer.flush().await.is_err() {
+                break;
+            }
+        }
+    };
+    // The client sends nothing more; reading tells when it goes away.
+    let receive = async {
+        let mut buf = [0u8; 1024];
+        while let Ok(n) = reader.read(&mut buf).await {
+            if n == 0 {
+                break;
+            }
+        }
+    };
+    tokio::select! {
+        () = send => {}
+        () = receive => {}
     }
 }
 

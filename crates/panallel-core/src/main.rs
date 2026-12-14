@@ -13,8 +13,9 @@ use panallel_core::ipc::BoxStream;
 use panallel_core::paths::Paths;
 use panallel_core::platform::{self, InputReader, RESET_MODES, RawTerminal};
 use panallel_core::protocol::{
-    AttachParams, Empty, ExitEvent, IdParams, ListParams, ListResult, ReadFormat, ReadParams,
-    ReadResult, StartParams, StopParams, TerminalInfo, TerminalStatus, attach,
+    AttachParams, Empty, Event, ExitEvent, IdParams, ListParams, ListResult, ProgramState,
+    ProgramStatus, ReadFormat, ReadParams, ReadResult, StartParams, StopParams, TerminalInfo,
+    TerminalStatus, attach,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
@@ -71,6 +72,20 @@ enum Command {
     },
     /// End a terminal and its program
     Kill { id: String },
+    /// Wait until a terminal's program ends, or reports one of the given states
+    ///
+    /// Exits with the program's exit code when it ends, 0 when a state is
+    /// reached, and 124 when the time runs out.
+    Wait {
+        id: String,
+        /// Also stop when the program's main status becomes one of these:
+        /// idle, working, done, blocked, error (comma-separated)
+        #[arg(long, value_delimiter = ',', value_name = "STATES")]
+        status: Vec<String>,
+        /// Give up after this many seconds
+        #[arg(long, value_name = "SECONDS")]
+        timeout: Option<u64>,
+    },
     /// Control the background server
     Server {
         #[command(subcommand)]
@@ -228,11 +243,129 @@ async fn client_command(paths: &Paths, command: Command) -> Result<i32> {
             let _: Empty = client.call("terminal.kill", IdParams { id }).await?;
             Ok(0)
         }
+        Command::Wait {
+            id,
+            status,
+            timeout,
+        } => {
+            let wanted = parse_states(&status)?;
+            let waiting = wait_for(paths, &id, &wanted);
+            let waited = match timeout {
+                None => waiting.await?,
+                Some(seconds) => {
+                    match tokio::time::timeout(Duration::from_secs(seconds), waiting).await {
+                        Ok(waited) => waited?,
+                        Err(_) => {
+                            eprintln!(
+                                "panallel-core: terminal {id} is still running after {seconds}s"
+                            );
+                            return Ok(124);
+                        }
+                    }
+                }
+            };
+            Ok(match waited {
+                Waited::Reached(status) => {
+                    println!("{}", describe_status(&status));
+                    0
+                }
+                Waited::Ended(Some(code)) => {
+                    println!("exited {code}");
+                    code
+                }
+                Waited::Ended(None) => {
+                    println!("exited");
+                    0
+                }
+            })
+        }
         Command::Server { action } => server_command(paths, action).await,
         Command::Schema | Command::Holder | Command::TestProgram | Command::Connect { .. } => {
             unreachable!()
         }
     }
+}
+
+enum Waited {
+    Reached(ProgramStatus),
+    Ended(Option<i32>),
+}
+
+fn parse_states(states: &[String]) -> Result<Vec<ProgramState>> {
+    states
+        .iter()
+        .map(|state| {
+            serde_json::from_value(serde_json::Value::String(state.trim().to_owned())).map_err(
+                |_| {
+                    anyhow::anyhow!(
+                        "unknown state {state}; use idle, working, done, blocked or error"
+                    )
+                },
+            )
+        })
+        .collect()
+}
+
+/// Whether waiting is over: the main status is one of `wanted`, or the program ended.
+fn waited(info: &TerminalInfo, wanted: &[ProgramState]) -> Option<Waited> {
+    if let Some(main) = info.program_status.iter().find(|r| r.id.is_none())
+        && wanted.contains(&main.state)
+    {
+        return Some(Waited::Reached(main.clone()));
+    }
+    (info.status == TerminalStatus::Exited).then_some(Waited::Ended(info.exit_code))
+}
+
+async fn wait_for(paths: &Paths, id: &str, wanted: &[ProgramState]) -> Result<Waited> {
+    let mut events = Client::connect(paths, true).await?;
+    events.subscribe().await?;
+    // Read the terminal after subscribing, so no change falls in between.
+    let mut client = Client::connect(paths, true).await?;
+    let mut info = get_terminal(&mut client, id).await?;
+    loop {
+        if let Some(waited) = waited(&info, wanted) {
+            return Ok(waited);
+        }
+        match events.next_event().await? {
+            None => bail!("lost the connection to the server"),
+            Some(Event::Changed { terminal } | Event::Exited { terminal }) if terminal.id == id => {
+                info = terminal;
+            }
+            Some(Event::Removed { id: gone }) if gone == id => bail!("terminal {id} was closed"),
+            Some(Event::Resync) => info = get_terminal(&mut client, id).await?,
+            Some(_) => {}
+        }
+    }
+}
+
+async fn get_terminal(client: &mut Client, id: &str) -> Result<TerminalInfo> {
+    client
+        .call("terminal.get", IdParams { id: id.to_owned() })
+        .await
+}
+
+/// A short description of a status record, such as `blocked (permission): Approve the deploy?`.
+fn describe_status(status: &ProgramStatus) -> String {
+    let state = serde_json::to_value(status.state)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .unwrap_or_default();
+    let mut out = state;
+    if let Some(progress) = status.progress {
+        out.push_str(&format!(" {progress}%"));
+    }
+    if let Some(kind) = status.kind
+        && let Some(kind) = serde_json::to_value(kind)
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_owned))
+    {
+        out.push_str(&format!(" ({kind})"));
+    }
+    if let Some(msg) = &status.msg {
+        out.push_str(": ");
+        out.push_str(msg);
+    }
+    out
 }
 
 /// Relays bytes between standard input/output and the server. Apps that cannot
@@ -393,12 +526,20 @@ fn print_table(terminals: &[TerminalInfo]) {
     let rows: Vec<[String; 5]> = terminals
         .iter()
         .map(|t| {
-            let status = match (t.status, t.exit_code) {
-                (TerminalStatus::Running, _) if t.attached > 0 => "attached".to_owned(),
-                (TerminalStatus::Running, _) => "running".to_owned(),
-                (TerminalStatus::Exited, Some(code)) => format!("exited ({code})"),
-                (TerminalStatus::Exited, None) => "exited".to_owned(),
+            let main = t.program_status.iter().find(|r| r.id.is_none());
+            let mut status = match (t.status, t.exit_code, main) {
+                (TerminalStatus::Running, _, Some(main)) => {
+                    let mut short = main.clone();
+                    short.msg = None;
+                    describe_status(&short)
+                }
+                (TerminalStatus::Running, _, None) => "running".to_owned(),
+                (TerminalStatus::Exited, Some(code), _) => format!("exited ({code})"),
+                (TerminalStatus::Exited, None, _) => "exited".to_owned(),
             };
+            if t.status == TerminalStatus::Running && t.attached > 0 {
+                status.push_str(", attached");
+            }
             [
                 t.id.clone(),
                 t.name.clone().unwrap_or_else(|| "-".to_owned()),
@@ -654,6 +795,12 @@ fn test_program() -> Result<i32> {
         if line == "size" {
             let (cols, rows) = size();
             writeln!(out, "size {cols}x{rows}")?;
+        } else if let Some(report) = line.strip_prefix("status ") {
+            write!(out, "\x1b]7501;{report}\x1b\\")?;
+            writeln!(out, "reported")?;
+        } else if let Some(name) = line.strip_prefix("env ") {
+            let value = std::env::var(name).unwrap_or_default();
+            writeln!(out, "env {name}={value}")?;
         } else if let Some(code) = line.strip_prefix("exit ") {
             return Ok(code.trim().parse().unwrap_or(1));
         } else {

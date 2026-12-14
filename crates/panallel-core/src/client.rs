@@ -10,7 +10,9 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 use crate::ipc::{self, BoxStream};
 use crate::paths::Paths;
-use crate::protocol::{HelloParams, HelloResult, PROTOCOL, Response};
+use crate::protocol::{
+    Empty, Event, HelloParams, HelloResult, PROTOCOL, Response, SubscribeParams,
+};
 
 /// The server is not running and was not started.
 #[derive(Debug)]
@@ -94,6 +96,32 @@ impl Client {
         Ok(serde_json::from_value(
             response.result.unwrap_or(Value::Null),
         )?)
+    }
+
+    /// Turns this connection into a stream of events; read them with [`Self::next_event`].
+    pub async fn subscribe(&mut self) -> Result<()> {
+        let _: Empty = self.call("events.subscribe", SubscribeParams {}).await?;
+        Ok(())
+    }
+
+    /// The next event on a subscribed connection, or `None` when the server closed it.
+    pub async fn next_event(&mut self) -> Result<Option<Event>> {
+        loop {
+            let mut line = Vec::new();
+            if self.conn.read_until(b'\n', &mut line).await? == 0 {
+                return Ok(None);
+            }
+            if line.iter().all(u8::is_ascii_whitespace) {
+                continue;
+            }
+            let message: Value =
+                serde_json::from_slice(&line).context("unreadable event from the server")?;
+            if message.get("method").and_then(Value::as_str) == Some("event")
+                && let Some(params) = message.get("params")
+            {
+                return Ok(Some(serde_json::from_value(params.clone())?));
+            }
+        }
     }
 
     /// The connection, for switching to frames after `terminal.attach`.

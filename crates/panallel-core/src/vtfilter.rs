@@ -10,6 +10,10 @@
 //! The filter works on a byte stream: a sequence split across two chunks is
 //! held back until it is complete. Anything that is not a query passes through
 //! unchanged and in order.
+//!
+//! On the way it notes what the server itself acts on (see [`Signal`]): status
+//! reports, which are meant for the server and are removed too, the start of a
+//! shell prompt and full resets, which pass through.
 
 /// Longest OSC string held back to check for a query. Queries are short; a
 /// longer string passes through as it arrives.
@@ -20,6 +24,21 @@ pub struct QueryFilter {
     state: State,
     /// The sequence being held back, from its ESC.
     held: Vec<u8>,
+    signals: Vec<Signal>,
+}
+
+/// Something in the output that the server acts on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Signal {
+    /// An OSC 7501 status report: the text after `7501;`, and the length of
+    /// the whole sequence from ESC to its terminator.
+    Status { body: Vec<u8>, len: usize },
+    /// `OSC 7501 ; ?`: the program asks whether status reports are supported.
+    StatusQuery,
+    /// `OSC 133 ; A`: the shell starts a new prompt.
+    Prompt,
+    /// `ESC c`: a full reset.
+    Reset,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -44,6 +63,11 @@ enum StrKind {
 }
 
 impl QueryFilter {
+    /// What the output seen so far asked of the server, oldest first.
+    pub fn take_signals(&mut self) -> Vec<Signal> {
+        std::mem::take(&mut self.signals)
+    }
+
     /// Filters one chunk of output.
     pub fn filter(&mut self, input: &[u8]) -> Vec<u8> {
         let mut out = Vec::with_capacity(input.len());
@@ -78,6 +102,9 @@ impl QueryFilter {
                         State::Escape
                     }
                     _ => {
+                        if b == b'c' {
+                            self.signals.push(Signal::Reset);
+                        }
                         self.flush(out);
                         State::Ground
                     }
@@ -189,7 +216,25 @@ impl QueryFilter {
 
     fn end_string(&mut self, kind: StrKind, out: &mut Vec<u8>) {
         let query = match kind {
-            StrKind::Osc => is_osc_query(string_body(&self.held)),
+            StrKind::Osc => {
+                let body = string_body(&self.held);
+                if let Some(report) = body.strip_prefix(b"7501;") {
+                    self.signals.push(if report == b"?" {
+                        Signal::StatusQuery
+                    } else {
+                        Signal::Status {
+                            body: report.to_vec(),
+                            len: self.held.len(),
+                        }
+                    });
+                    true
+                } else {
+                    if body == b"133;A" || body.starts_with(b"133;A;") {
+                        self.signals.push(Signal::Prompt);
+                    }
+                    is_osc_query(body)
+                }
+            }
             StrKind::Dcs => true,
         };
         if query {
@@ -316,6 +361,38 @@ mod tests {
         assert_eq!(&out[osc.len()..], b"after");
         let sixel = b"\x1bPq#0;2;0;0;0#0~~\x1b\\done";
         assert_eq!(run(&[sixel]), sixel);
+    }
+
+    #[test]
+    fn signals_are_noted() {
+        let mut filter = QueryFilter::default();
+        let out = filter.filter(b"a\x1b]7501;state=working\x1b\\b\x1b]7501;?\x07");
+        let out = [
+            out,
+            filter.filter(b"\x1b]133;A\x07$ \x1b]133;A;k=i\x1b\\\x1bcz"),
+        ]
+        .concat();
+        // Status reports are for the server; prompts and resets pass through.
+        assert_eq!(out, b"ab\x1b]133;A\x07$ \x1b]133;A;k=i\x1b\\\x1bcz");
+        assert_eq!(
+            filter.take_signals(),
+            [
+                Signal::Status {
+                    body: b"state=working".to_vec(),
+                    len: 22
+                },
+                Signal::StatusQuery,
+                Signal::Prompt,
+                Signal::Prompt,
+                Signal::Reset,
+            ]
+        );
+        assert!(filter.take_signals().is_empty());
+        // A report split across chunks.
+        assert_eq!(run(&[b"\x1b]75", b"01;state=done", b"\x07x"]), b"x");
+        // Other OSC 133 marks are not prompts.
+        filter.filter(b"\x1b]133;B\x07\x1b]133;C\x07");
+        assert!(filter.take_signals().is_empty());
     }
 
     #[test]

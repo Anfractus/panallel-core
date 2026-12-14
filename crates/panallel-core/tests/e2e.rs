@@ -11,9 +11,9 @@ use panallel_core::frame;
 use panallel_core::ipc::BoxStream;
 use panallel_core::paths::Paths;
 use panallel_core::protocol::{
-    AttachParams, Empty, ExitEvent, IdParams, ListParams, ListResult, ReadParams, ReadResult,
-    ResizeParams, RpcError, StartParams, TerminalInfo, TerminalStatus, WriteParams, attach,
-    error as code,
+    AttachParams, BlockedKind, Empty, Event, ExitEvent, IdParams, ListParams, ListResult,
+    ProgramState, ReadParams, ReadResult, ResizeParams, RpcError, StartParams, TerminalInfo,
+    TerminalStatus, WriteParams, attach, error as code,
 };
 use tokio::io::{BufReader, ReadHalf, WriteHalf};
 
@@ -460,6 +460,204 @@ async fn stop_all_ends_everything() {
     assert!(String::from_utf8_lossy(&out.stdout).contains("ended 1 terminal"));
     assert!(!panallel_core::client::is_running(&env.paths).await);
     assert!(!panallel_core::client::holder_is_running(&env.paths).await);
+}
+
+/// Reads events until one about terminal `id` passes `check`.
+async fn wait_event(events: &mut Client, id: &str, check: impl Fn(&Event) -> bool) -> Event {
+    let deadline = tokio::time::Instant::now() + TIMEOUT;
+    loop {
+        let event = tokio::time::timeout_at(deadline, events.next_event())
+            .await
+            .expect("the event did not arrive")
+            .unwrap()
+            .expect("the server closed the event connection");
+        let about = match &event {
+            Event::Started { terminal }
+            | Event::Changed { terminal }
+            | Event::Exited { terminal } => terminal.id == id,
+            Event::Removed { id: gone } => gone == id,
+            Event::Resync => false,
+        };
+        if about && check(&event) {
+            return event;
+        }
+    }
+}
+
+fn main_state(event: &Event) -> Option<ProgramState> {
+    match event {
+        Event::Started { terminal } | Event::Changed { terminal } | Event::Exited { terminal } => {
+            terminal
+                .program_status
+                .iter()
+                .find(|r| r.id.is_none())
+                .map(|r| r.state)
+        }
+        _ => None,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn programs_report_their_status() {
+    let env = Env::new();
+    let mut client = env.client().await;
+    let mut events = env.client().await;
+    events.subscribe().await.unwrap();
+    let term = start(&mut client, None).await;
+    wait_event(&mut events, &term.id, |e| {
+        matches!(e, Event::Started { .. })
+    })
+    .await;
+    wait_for(&mut client, &term.id, "ready").await;
+
+    // "QnVpbGRpbmc=" is "Building".
+    write(
+        &mut client,
+        &term.id,
+        "status state=working:app=build:progress=40:msg=QnVpbGRpbmc=\r",
+    )
+    .await;
+    let Event::Changed { terminal } = wait_event(&mut events, &term.id, |e| {
+        main_state(e) == Some(ProgramState::Working)
+    })
+    .await
+    else {
+        panic!("expected a change");
+    };
+    let main = &terminal.program_status[0];
+    assert_eq!(main.progress, Some(40));
+    assert_eq!(main.app.as_deref(), Some("build"));
+    assert_eq!(main.msg.as_deref(), Some("Building"));
+    // The report is for the server, not for the screen.
+    let screen = wait_for(&mut client, &term.id, "reported").await;
+    assert!(!screen.contains("7501"), "{screen}");
+
+    // A child record inherits the app; "QXBwcm92ZT8=" is "Approve?".
+    write(
+        &mut client,
+        &term.id,
+        "status state=blocked:id=deploy:kind=permission:msg=QXBwcm92ZT8=\r",
+    )
+    .await;
+    wait_event(&mut events, &term.id, |e| match e {
+        Event::Changed { terminal } => terminal.program_status.len() == 2,
+        _ => false,
+    })
+    .await;
+    let info = get(&mut client, &term.id).await;
+    let child = &info.program_status[1];
+    assert_eq!(child.id.as_deref(), Some("deploy"));
+    assert_eq!(child.state, ProgramState::Blocked);
+    assert_eq!(child.kind, Some(BlockedKind::Permission));
+    assert_eq!(child.app.as_deref(), Some("build"));
+
+    write(&mut client, &term.id, "status state=done\r").await;
+    wait_event(&mut events, &term.id, |e| {
+        main_state(e) == Some(ProgramState::Done)
+    })
+    .await;
+
+    // When the program ends, what was finished stays and what waited is over.
+    write(&mut client, &term.id, "exit 0\r").await;
+    let Event::Exited { terminal } =
+        wait_event(&mut events, &term.id, |e| matches!(e, Event::Exited { .. })).await
+    else {
+        unreachable!()
+    };
+    assert_eq!(terminal.status, TerminalStatus::Exited);
+    let states: Vec<_> = terminal.program_status.iter().map(|r| r.state).collect();
+    assert_eq!(states, [ProgramState::Done]);
+
+    let _: Empty = client
+        .call(
+            "terminal.kill",
+            IdParams {
+                id: term.id.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    wait_event(&mut events, &term.id, |e| {
+        matches!(e, Event::Removed { .. })
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn wait_returns_on_a_state_or_the_end() {
+    let env = Env::new();
+    let mut client = env.client().await;
+    let term = start(&mut client, None).await;
+    wait_for(&mut client, &term.id, "ready").await;
+
+    // Nothing happens before the time runs out.
+    let out = env.cli(&["wait", &term.id, "--status", "done", "--timeout", "1"]);
+    assert_eq!(out.status.code(), Some(124), "{out:?}");
+
+    // A waiter started first sees the state when it comes.
+    let mut waiter = Command::new(EXE)
+        .args(["wait", &term.id, "--status", "blocked,done"])
+        .env("PANALLEL_CORE_HOME", &env.paths.home)
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    write(
+        &mut client,
+        &term.id,
+        "status state=blocked:kind=question:msg=QXBwcm92ZT8=\r",
+    )
+    .await;
+    let status = tokio::task::spawn_blocking(move || {
+        let status = wait_child(&mut waiter);
+        let mut out = String::new();
+        std::io::Read::read_to_string(&mut waiter.stdout.take().unwrap(), &mut out).unwrap();
+        (status, out)
+    })
+    .await
+    .unwrap();
+    assert!(status.0.success());
+    assert_eq!(status.1.trim(), "blocked (question): Approve?");
+
+    // A state already reached returns at once.
+    let out = env.cli(&["wait", &term.id, "--status", "blocked"]);
+    assert!(out.status.success());
+
+    // Without a state it waits for the end, and passes on the exit code.
+    write(&mut client, &term.id, "exit 3\r").await;
+    let out = env.cli(&["wait", &term.id]);
+    assert_eq!(out.status.code(), Some(3));
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "exited 3");
+
+    let out = env.cli(&["wait", &term.id, "--status", "sleeping"]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("unknown state sleeping"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn programs_can_find_their_terminal_and_server() {
+    let env = Env::new();
+    let mut client = env.client().await;
+    let term = start(&mut client, None).await;
+    wait_for(&mut client, &term.id, "ready").await;
+    write(&mut client, &term.id, "env PANALLEL_CORE_TERMINAL_ID\r").await;
+    wait_for(
+        &mut client,
+        &term.id,
+        &format!("env PANALLEL_CORE_TERMINAL_ID={}", term.id),
+    )
+    .await;
+    write(&mut client, &term.id, "env PANALLEL_CORE_HOME\r").await;
+    let screen = wait_for(&mut client, &term.id, "env PANALLEL_CORE_HOME=").await;
+    // The screen wraps long lines; compare without line breaks.
+    let flat: String = screen.split('\n').collect();
+    assert!(
+        flat.contains(&format!(
+            "env PANALLEL_CORE_HOME={}",
+            env.paths.home.to_string_lossy()
+        )),
+        "{screen}"
+    );
 }
 
 /// Waits for a child process, failing the test if it takes too long.

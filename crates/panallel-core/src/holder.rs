@@ -178,6 +178,8 @@ struct Server {
 
 struct Holder {
     events: mpsc::UnboundedSender<Event>,
+    /// The state folder, passed to programs so the tools they run reach this server.
+    home: String,
     terms: BTreeMap<u32, Held>,
     next_id: u32,
     /// The server that said hello last; only it is heard.
@@ -229,6 +231,7 @@ async fn serve(paths: &Paths) -> Result<()> {
     );
     let mut holder = Holder {
         events,
+        home: paths.home.to_string_lossy().into_owned(),
         terms: BTreeMap::new(),
         next_id: 1,
         server: None,
@@ -477,6 +480,7 @@ impl Holder {
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");
         cmd.env("PANALLEL_CORE_TERMINAL_ID", id.to_string());
+        cmd.env(crate::paths::HOME_ENV, &self.home);
         let cwd = spec
             .cwd
             .clone()

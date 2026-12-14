@@ -6,23 +6,29 @@
 //! from, so a client never misses or repeats a byte.
 //!
 //! The screen answers every query the program asks its terminal; clients get
-//! the output without the queries (see [`crate::vtfilter`]).
+//! the output without the queries (see [`crate::vtfilter`]). It also keeps
+//! what the programs report about themselves (see [`crate::status`]).
 
 use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow};
 use ghostty_vt::fmt::{Format, Formatter, FormatterOptions};
 use ghostty_vt::{Event, Terminal, TerminalOptions};
 use tokio::sync::{mpsc, oneshot};
 
-use crate::protocol::{Cursor, ReadFormat, ReadResult};
-use crate::vtfilter::QueryFilter;
+use crate::protocol::{Cursor, ProgramStatus, ReadFormat, ReadResult};
+use crate::status::StatusBook;
+use crate::vtfilter::{QueryFilter, Signal};
 
 /// History kept per terminal, in bytes of screen memory.
 const MAX_SCROLLBACK: usize = 4 << 20;
 /// Cell size reported to programs that ask for pixel sizes.
 const CELL_WIDTH_PX: u32 = 8;
 const CELL_HEIGHT_PX: u32 = 16;
+/// The answer to `OSC 7501 ; ?`: status reports are supported, with every
+/// state and kind of the first revision.
+const STATUS_SUPPORTED: &[u8] = b"\x1b]7501;?\x1b\\";
 
 /// What an attached client receives.
 #[derive(Debug)]
@@ -52,10 +58,23 @@ enum Cmd {
 pub struct Live {
     pub title: Option<String>,
     pub attached: u32,
+    pub program_status: Vec<ProgramStatus>,
 }
 
 /// Sends bytes to the program, such as answers to terminal queries.
 pub type Respond = Box<dyn Fn(Vec<u8>) + Send>;
+
+/// What changed, for the server's events.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Change {
+    /// Something in [`Live`] changed.
+    Live,
+    /// The program ended, and the screen has taken it in.
+    Exited,
+}
+
+/// Tells the server that something changed.
+pub type Notify = Box<dyn Fn(Change) + Send>;
 
 #[derive(Clone)]
 pub struct Screen {
@@ -73,6 +92,7 @@ impl Screen {
         history: Vec<u8>,
         exit: Option<Option<i32>>,
         respond: Respond,
+        notify: Notify,
     ) -> Result<Self> {
         let (cmds, rx) = std::sync::mpsc::channel();
         let live = Arc::new(Mutex::new(Live::default()));
@@ -94,16 +114,26 @@ impl Screen {
                         thread_live.lock().unwrap().title = Some(title);
                     }
                 }
-                let _ = ready_tx.send(Ok(()));
-                ScreenThread {
+                let mut thread = ScreenThread {
                     term,
                     live: thread_live,
                     respond,
+                    notify,
                     subscribers: Vec::new(),
                     filter: QueryFilter::default(),
+                    book: StatusBook::default(),
                     exit,
+                };
+                // Rebuild what the programs reported from the kept output.
+                let mut replay = QueryFilter::default();
+                replay.filter(&history);
+                thread.apply_signals(replay.take_signals(), false);
+                if thread.exit.is_some() {
+                    thread.book.end_activity();
                 }
-                .run(rx);
+                thread.live.lock().unwrap().program_status = thread.book.list();
+                let _ = ready_tx.send(Ok(()));
+                thread.run(rx);
             })
             .context("cannot start a screen thread")?;
         ready_rx
@@ -161,6 +191,10 @@ impl Screen {
     pub fn attached(&self) -> u32 {
         self.live.lock().unwrap().attached
     }
+
+    pub fn program_status(&self) -> Vec<ProgramStatus> {
+        self.live.lock().unwrap().program_status.clone()
+    }
 }
 
 fn new_terminal(cols: u16, rows: u16) -> Result<Terminal> {
@@ -182,8 +216,10 @@ struct ScreenThread {
     term: Terminal,
     live: Arc<Mutex<Live>>,
     respond: Respond,
+    notify: Notify,
     subscribers: Vec<mpsc::Sender<AttachMsg>>,
     filter: QueryFilter,
+    book: StatusBook,
     exit: Option<Option<i32>>,
 }
 
@@ -195,6 +231,10 @@ impl ScreenThread {
                     self.term.vt_write(&data);
                     self.drain_events();
                     let data = self.filter.filter(&data);
+                    let signals = self.filter.take_signals();
+                    if !signals.is_empty() && self.apply_signals(signals, true) {
+                        self.publish_status();
+                    }
                     if !data.is_empty() && !self.subscribers.is_empty() {
                         self.subscribers
                             .retain(|s| s.try_send(AttachMsg::Data(data.clone())).is_ok());
@@ -235,7 +275,13 @@ impl ScreenThread {
                     for s in self.subscribers.drain(..) {
                         let _ = s.try_send(AttachMsg::Exit(code));
                     }
-                    self.count();
+                    let mut live = self.live.lock().unwrap();
+                    live.attached = 0;
+                    if self.book.end_activity() {
+                        live.program_status = self.book.list();
+                    }
+                    drop(live);
+                    (self.notify)(Change::Exited);
                 }
             }
         }
@@ -246,14 +292,54 @@ impl ScreenThread {
         for event in self.term.events() {
             match event {
                 Event::PtyWrite(bytes) => (self.respond)(bytes),
-                Event::TitleChanged(title) => self.live.lock().unwrap().title = Some(title),
+                Event::TitleChanged(title) => {
+                    let mut live = self.live.lock().unwrap();
+                    if live.title.as_ref() != Some(&title) {
+                        live.title = Some(title);
+                        drop(live);
+                        (self.notify)(Change::Live);
+                    }
+                }
                 _ => {}
             }
         }
     }
 
+    /// Acts on what the output asked of the server. `live` is false while
+    /// replaying kept output, whose questions were answered long ago. Returns
+    /// whether the programs' reports changed.
+    fn apply_signals(&mut self, signals: Vec<Signal>, live: bool) -> bool {
+        let now = now_millis();
+        let mut changed = false;
+        for signal in signals {
+            changed |= match signal {
+                Signal::Status { body, len } => self.book.apply(&body, len, now),
+                Signal::StatusQuery => {
+                    if live && self.exit.is_none() {
+                        (self.respond)(STATUS_SUPPORTED.to_vec());
+                    }
+                    false
+                }
+                Signal::Prompt => self.book.end_activity(),
+                Signal::Reset => self.book.reset(),
+            };
+        }
+        changed
+    }
+
+    fn publish_status(&self) {
+        self.live.lock().unwrap().program_status = self.book.list();
+        (self.notify)(Change::Live);
+    }
+
     fn count(&self) {
-        self.live.lock().unwrap().attached = self.subscribers.len() as u32;
+        let attached = self.subscribers.len() as u32;
+        let mut live = self.live.lock().unwrap();
+        if live.attached != attached {
+            live.attached = attached;
+            drop(live);
+            (self.notify)(Change::Live);
+        }
     }
 
     /// Bytes that draw the current screen on a cleared terminal of the same size.
@@ -306,23 +392,97 @@ impl ScreenThread {
     }
 }
 
+fn now_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::protocol::ProgramState;
 
     fn screen(
         cols: u16,
         rows: u16,
         history: &[u8],
     ) -> (Screen, std::sync::mpsc::Receiver<Vec<u8>>) {
+        let (s, answers, _) = screen_with(cols, rows, history, None);
+        (s, answers)
+    }
+
+    fn screen_with(
+        cols: u16,
+        rows: u16,
+        history: &[u8],
+        exit: Option<Option<i32>>,
+    ) -> (
+        Screen,
+        std::sync::mpsc::Receiver<Vec<u8>>,
+        std::sync::mpsc::Receiver<Change>,
+    ) {
         let (tx, rx) = std::sync::mpsc::channel();
         let respond: Respond = Box::new(move |b| {
             let _ = tx.send(b);
         });
+        let (changes_tx, changes) = std::sync::mpsc::channel();
+        let notify: Notify = Box::new(move |c| {
+            let _ = changes_tx.send(c);
+        });
         (
-            Screen::spawn(1, cols, rows, history.to_vec(), None, respond).unwrap(),
+            Screen::spawn(1, cols, rows, history.to_vec(), exit, respond, notify).unwrap(),
             rx,
+            changes,
         )
+    }
+
+    fn states(s: &Screen) -> Vec<ProgramState> {
+        s.program_status().iter().map(|r| r.state).collect()
+    }
+
+    #[tokio::test]
+    async fn status_reports_are_kept_and_answered() {
+        let (s, answers, changes) = screen_with(20, 3, b"", None);
+        s.feed(b"\x1b]7501;?\x1b\\".to_vec());
+        s.feed(b"\x1b]7501;state=working:msg=aGk\x07".to_vec());
+        s.read(None, ReadFormat::Text).await.unwrap();
+        assert_eq!(answers.recv().unwrap(), STATUS_SUPPORTED);
+        assert_eq!(states(&s), [ProgramState::Working]);
+        assert_eq!(s.program_status()[0].msg.as_deref(), Some("hi"));
+        assert_eq!(changes.try_recv(), Ok(Change::Live));
+        // A new prompt ends what was working.
+        s.feed(b"\x1b]7501;state=done:id=a\x07\x1b]133;A\x07".to_vec());
+        s.read(None, ReadFormat::Text).await.unwrap();
+        assert_eq!(states(&s), [ProgramState::Done]);
+        // So does a full reset, for everything.
+        s.feed(b"\x1bc".to_vec());
+        s.read(None, ReadFormat::Text).await.unwrap();
+        assert!(states(&s).is_empty());
+    }
+
+    #[tokio::test]
+    async fn status_comes_back_from_kept_output() {
+        let history = b"\x1b]7501;?\x07\x1b]7501;state=working\x07\x1b]7501;state=done:id=a\x07";
+        let (s, answers, _) = screen_with(20, 3, history, None);
+        assert_eq!(states(&s), [ProgramState::Working, ProgramState::Done]);
+        // Old questions are not answered again.
+        assert!(answers.try_recv().is_err());
+        // For a program that has ended, only finished records remain.
+        let (s, _, _) = screen_with(20, 3, history, Some(Some(0)));
+        assert_eq!(states(&s), [ProgramState::Done]);
+    }
+
+    #[tokio::test]
+    async fn the_end_of_the_program_ends_its_activity() {
+        let (s, _, changes) = screen_with(20, 3, b"", None);
+        s.feed(b"\x1b]7501;state=working\x07".to_vec());
+        s.exited(Some(0));
+        s.read(None, ReadFormat::Text).await.unwrap();
+        assert!(states(&s).is_empty());
+        assert_eq!(changes.try_recv(), Ok(Change::Live));
+        assert_eq!(changes.try_recv(), Ok(Change::Exited));
     }
 
     #[tokio::test]

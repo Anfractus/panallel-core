@@ -8,7 +8,7 @@ It draws nothing on its own. Panallel and any other client connect to it through
 
 panallel-core is built by [Anfractus](https://github.com/Anfractus).
 
-> **Status:** early preview. Persistent local terminals work today on Windows, macOS and Linux; remote machines, files and status reports are next. There are no prebuilt releases yet. Star or watch the repository to follow along.
+> **Status:** early preview. Persistent local terminals and status reports work today on Windows, macOS and Linux; reopening programs after a reboot, remote machines and files are next. There are no prebuilt releases yet. Star or watch the repository to follow along.
 
 ## Highlights
 
@@ -30,12 +30,19 @@ panallel-core run --bg -- npm run dev    # start a program in a background termi
 panallel-core ls                         # list your terminals
 panallel-core attach <id>                # jump back in (ctrl+] to detach)
 panallel-core read <id> --lines 50       # print the latest output
+panallel-core wait <id> --status done    # wait until the program is done (or ends)
 panallel-core kill <id>                  # end a terminal and its program
 panallel-core server stop                # stop the engine; your programs keep running
 ```
 
 Close the window, open a new one and run `panallel-core ls`: your terminals are
-still there. The engine starts on its own the first time you need it.
+still there, with what each program last reported, such as `working 40%` or
+`blocked (permission)`. The engine starts on its own the first time you need it.
+
+`wait` makes scripts and agents easy to chain: it returns when the program
+reports one of the states you name, or passes on its exit code when it ends.
+Programs started in a terminal find its id in `PANALLEL_CORE_TERMINAL_ID`, so
+they can start, watch and wait for terminals of their own.
 
 Coming next:
 
