@@ -1,0 +1,625 @@
+//! panallel-core: runs programs in terminals that keep running after the window that opened them closes.
+
+use std::collections::BTreeMap;
+use std::io::{BufRead, IsTerminal, Write};
+use std::path::PathBuf;
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use clap::{Parser, Subcommand};
+use panallel_core::client::{self, Client, NotRunning};
+use panallel_core::frame;
+use panallel_core::ipc::BoxStream;
+use panallel_core::paths::Paths;
+use panallel_core::platform::{self, InputReader, RESET_MODES, RawTerminal};
+use panallel_core::protocol::{
+    AttachParams, Empty, ExitEvent, IdParams, ListParams, ListResult, ReadFormat, ReadParams,
+    ReadResult, StartParams, StopParams, TerminalInfo, TerminalStatus, attach,
+};
+use tokio::io::{AsyncWriteExt, BufReader};
+use tokio::sync::mpsc;
+
+#[derive(Parser)]
+#[command(
+    name = "panallel-core",
+    version,
+    about = "Terminals that keep running",
+    propagate_version = true
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Start a program in a new terminal (your shell if none is given)
+    Run {
+        /// Start it and print its id instead of attaching
+        #[arg(long)]
+        bg: bool,
+        /// A name to find the terminal by
+        #[arg(long)]
+        name: Option<String>,
+        /// Folder to start in (default: the current folder)
+        #[arg(long)]
+        cwd: Option<PathBuf>,
+        /// A label for clients, as key=value; repeat for more
+        #[arg(long = "label", value_name = "KEY=VALUE")]
+        labels: Vec<String>,
+        /// The program and its arguments
+        #[arg(last = true)]
+        argv: Vec<String>,
+    },
+    /// List terminals
+    Ls {
+        /// Print JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Attach to a terminal (ctrl+] detaches)
+    Attach { id: String },
+    /// Print a terminal's screen and recent output
+    Read {
+        id: String,
+        /// Only the last this many lines
+        #[arg(long)]
+        lines: Option<u32>,
+        /// Keep colors and styles as escape sequences
+        #[arg(long)]
+        vt: bool,
+    },
+    /// End a terminal and its program
+    Kill { id: String },
+    /// Control the background server
+    Server {
+        #[command(subcommand)]
+        action: ServerAction,
+    },
+    /// Print the API's JSON Schema
+    Schema,
+    #[command(hide = true)]
+    Holder,
+    #[command(hide = true, name = "__test-program")]
+    TestProgram,
+}
+
+#[derive(Subcommand)]
+enum ServerAction {
+    /// Start the server if it is not running
+    Start,
+    /// Stop the server; terminals keep running and come back when it starts again
+    Stop {
+        /// Also end every terminal
+        #[arg(long)]
+        all: bool,
+    },
+    /// Show whether the server is running
+    Status,
+    #[command(hide = true)]
+    Run,
+}
+
+fn main() {
+    let cli = Cli::parse();
+    let code = match run(cli) {
+        Ok(code) => code,
+        Err(e) => {
+            eprintln!("panallel-core: {e:#}");
+            1
+        }
+    };
+    std::process::exit(code);
+}
+
+fn run(cli: Cli) -> Result<i32> {
+    let paths = Paths::resolve()?;
+    match cli.command {
+        Command::Holder => panallel_core::holder::run(&paths).map(|()| 0),
+        Command::Server {
+            action: ServerAction::Run,
+        } => panallel_core::server::run(&paths).map(|()| 0),
+        Command::TestProgram => test_program(),
+        Command::Schema => {
+            let schema = panallel_core::protocol::schema();
+            println!("{}", serde_json::to_string_pretty(&schema)?);
+            Ok(0)
+        }
+        command => tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(client_command(&paths, command)),
+    }
+}
+
+async fn client_command(paths: &Paths, command: Command) -> Result<i32> {
+    match command {
+        Command::Run {
+            bg,
+            name,
+            cwd,
+            labels,
+            argv,
+        } => {
+            if !bg && !std::io::stdin().is_terminal() {
+                bail!("run needs an interactive terminal; use --bg to start in the background");
+            }
+            let cwd = match cwd {
+                Some(dir) => std::path::absolute(&dir)?,
+                None => std::env::current_dir().context("cannot read the current folder")?,
+            };
+            let env: BTreeMap<String, String> = std::env::vars_os()
+                .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+                .collect();
+            let (cols, rows) = platform::terminal_size().unwrap_or((80, 24));
+            let mut client = Client::connect(paths, true).await?;
+            let info: TerminalInfo = client
+                .call(
+                    "terminal.start",
+                    StartParams {
+                        argv: (!argv.is_empty()).then_some(argv),
+                        cwd: Some(cwd.to_string_lossy().into_owned()),
+                        env: Some(env),
+                        cols: Some(cols),
+                        rows: Some(rows),
+                        name,
+                        labels: Some(parse_labels(&labels)?),
+                    },
+                )
+                .await?;
+            if bg {
+                println!("{}", info.id);
+                return Ok(0);
+            }
+            attach_session(paths, client, &info.id, true).await
+        }
+        Command::Ls { json } => {
+            let mut client = Client::connect(paths, true).await?;
+            let list: ListResult = client.call("terminal.list", ListParams::default()).await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&list.terminals)?);
+            } else {
+                print_table(&list.terminals);
+            }
+            Ok(0)
+        }
+        Command::Attach { id } => {
+            if !std::io::stdin().is_terminal() {
+                bail!("attach needs an interactive terminal");
+            }
+            let client = Client::connect(paths, true).await?;
+            attach_session(paths, client, &id, false).await
+        }
+        Command::Read { id, lines, vt } => {
+            let mut client = Client::connect(paths, true).await?;
+            let result: ReadResult = client
+                .call(
+                    "terminal.read",
+                    ReadParams {
+                        id,
+                        lines,
+                        format: vt.then_some(ReadFormat::Vt),
+                    },
+                )
+                .await?;
+            println!("{}", result.text);
+            Ok(0)
+        }
+        Command::Kill { id } => {
+            let mut client = Client::connect(paths, true).await?;
+            let _: Empty = client.call("terminal.kill", IdParams { id }).await?;
+            Ok(0)
+        }
+        Command::Server { action } => server_command(paths, action).await,
+        Command::Schema | Command::Holder | Command::TestProgram => unreachable!(),
+    }
+}
+
+async fn server_command(paths: &Paths, action: ServerAction) -> Result<i32> {
+    match action {
+        ServerAction::Start => {
+            let client = Client::connect(paths, true).await?;
+            println!(
+                "The server is running (version {}, pid {}).",
+                client.hello.version, client.hello.pid
+            );
+            Ok(0)
+        }
+        ServerAction::Status => match Client::connect(paths, false).await {
+            Ok(mut client) => {
+                let list: ListResult = client.call("terminal.list", ListParams::default()).await?;
+                let running = count_running(&list);
+                println!(
+                    "The server is running (version {}, pid {}) with {running} running {}.",
+                    client.hello.version,
+                    client.hello.pid,
+                    plural(running, "terminal", "terminals")
+                );
+                Ok(0)
+            }
+            Err(e) if e.is::<NotRunning>() => {
+                println!("The server is not running.");
+                Ok(3)
+            }
+            Err(e) => Err(e),
+        },
+        ServerAction::Stop { all } => {
+            // A holder without a server still holds terminals: start a server to end them.
+            let autostart = all && client::holder_is_running(paths).await;
+            let mut client = match Client::connect(paths, autostart).await {
+                Ok(client) => client,
+                Err(e) if e.is::<NotRunning>() => {
+                    println!("The server is not running.");
+                    return Ok(0);
+                }
+                Err(e) => return Err(e),
+            };
+            let list: ListResult = client.call("terminal.list", ListParams::default()).await?;
+            let running = count_running(&list);
+            let _: Empty = client
+                .call("server.stop", StopParams { all: Some(all) })
+                .await?;
+            drop(client);
+            wait_until(|| async { !client::is_running(paths).await }).await;
+            if all {
+                wait_until(|| async { !client::holder_is_running(paths).await }).await;
+                println!(
+                    "Stopped the server and ended {running} {}.",
+                    plural(running, "terminal", "terminals")
+                );
+            } else if running > 0 {
+                println!(
+                    "Stopped the server. {running} {} keep running and come back when it starts again.",
+                    plural(running, "terminal", "terminals")
+                );
+            } else {
+                println!("Stopped the server.");
+            }
+            Ok(0)
+        }
+        ServerAction::Run => unreachable!(),
+    }
+}
+
+fn count_running(list: &ListResult) -> usize {
+    list.terminals
+        .iter()
+        .filter(|t| t.status == TerminalStatus::Running)
+        .count()
+}
+
+async fn wait_until<F, Fut>(mut done: F)
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    for _ in 0..100 {
+        if done().await {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+fn plural<'a>(n: usize, one: &'a str, many: &'a str) -> &'a str {
+    if n == 1 { one } else { many }
+}
+
+fn parse_labels(labels: &[String]) -> Result<BTreeMap<String, String>> {
+    labels
+        .iter()
+        .map(|label| match label.split_once('=') {
+            Some((k, v)) if !k.is_empty() => Ok((k.to_owned(), v.to_owned())),
+            _ => bail!("a label looks like key=value, not {label}"),
+        })
+        .collect()
+}
+
+fn print_table(terminals: &[TerminalInfo]) {
+    if terminals.is_empty() {
+        println!("No terminals. Start one with `panallel-core run`.");
+        return;
+    }
+    let rows: Vec<[String; 5]> = terminals
+        .iter()
+        .map(|t| {
+            let status = match (t.status, t.exit_code) {
+                (TerminalStatus::Running, _) if t.attached > 0 => "attached".to_owned(),
+                (TerminalStatus::Running, _) => "running".to_owned(),
+                (TerminalStatus::Exited, Some(code)) => format!("exited ({code})"),
+                (TerminalStatus::Exited, None) => "exited".to_owned(),
+            };
+            [
+                t.id.clone(),
+                t.name.clone().unwrap_or_else(|| "-".to_owned()),
+                status,
+                format!("{}x{}", t.cols, t.rows),
+                t.argv.join(" "),
+            ]
+        })
+        .collect();
+    let header = ["ID", "NAME", "STATUS", "SIZE", "COMMAND"];
+    let mut widths = header.map(str::len);
+    for row in &rows {
+        for (w, cell) in widths.iter_mut().zip(row) {
+            *w = (*w).max(cell.chars().count());
+        }
+    }
+    let line = |cells: [&str; 5]| {
+        let mut out = String::new();
+        for (i, cell) in cells.iter().enumerate() {
+            if i == cells.len() - 1 {
+                out.push_str(cell);
+            } else {
+                out.push_str(&format!("{cell:<w$}  ", w = widths[i]));
+            }
+        }
+        println!("{}", out.trim_end());
+    };
+    line(header);
+    for row in &rows {
+        line([&row[0], &row[1], &row[2], &row[3], &row[4]]);
+    }
+}
+
+enum Outcome {
+    Detached,
+    Exited(Option<i32>),
+    Lost,
+}
+
+/// Attaches this terminal to a panallel-core terminal until detach or exit.
+async fn attach_session(
+    paths: &Paths,
+    mut client: Client,
+    id: &str,
+    remove_on_exit: bool,
+) -> Result<i32> {
+    let size = platform::terminal_size().unwrap_or((80, 24));
+    let raw = RawTerminal::enable()?;
+    let attached: Result<TerminalInfo> = client
+        .call(
+            "terminal.attach",
+            AttachParams {
+                id: id.to_owned(),
+                cols: Some(size.0),
+                rows: Some(size.1),
+            },
+        )
+        .await;
+    if let Err(e) = attached {
+        drop(raw);
+        return Err(e);
+    }
+    let mut alt = AltScreen::default();
+    let outcome = pump(client.into_stream(), size, &mut alt).await;
+    let _ = platform::write_output(RESET_MODES);
+    if alt.active {
+        let _ = platform::write_output(b"\x1b[?1049l");
+    }
+    drop(raw);
+    match outcome? {
+        Outcome::Detached => {
+            eprintln!("\n[detached from terminal {id}; `panallel-core attach {id}` to return]");
+            Ok(0)
+        }
+        Outcome::Exited(exit_code) => {
+            if remove_on_exit {
+                if let Ok(mut client) = Client::connect(paths, false).await {
+                    let _: Result<Empty> = client
+                        .call("terminal.kill", IdParams { id: id.to_owned() })
+                        .await;
+                }
+            } else {
+                match exit_code {
+                    Some(code) => eprintln!("\n[terminal {id} ended with exit code {code}]"),
+                    None => eprintln!("\n[terminal {id} ended]"),
+                }
+            }
+            Ok(exit_code.unwrap_or(0))
+        }
+        Outcome::Lost => bail!("lost the connection to the server"),
+    }
+}
+
+async fn pump(
+    conn: BufReader<BoxStream>,
+    mut size: (u16, u16),
+    alt: &mut AltScreen,
+) -> Result<Outcome> {
+    let (mut reader, mut writer) = tokio::io::split(conn);
+
+    // Frames are read on their own task: a frame read is not safe to cancel.
+    let (frames_tx, mut frames) = mpsc::channel(64);
+    tokio::spawn(async move {
+        loop {
+            let frame = frame::read(&mut reader).await;
+            let end = !matches!(frame, Ok(Some(_)));
+            if frames_tx.send(frame).await.is_err() || end {
+                break;
+            }
+        }
+    });
+
+    // Key input blocks, so it is read on a thread.
+    let (keys_tx, mut keys) = mpsc::channel::<Vec<u8>>(16);
+    std::thread::spawn(move || {
+        let mut input = InputReader::default();
+        while let Ok(bytes) = input.read() {
+            if bytes.is_empty() || keys_tx.blocking_send(bytes).is_err() {
+                break;
+            }
+        }
+    });
+
+    let mut tick = tokio::time::interval(Duration::from_millis(250));
+    loop {
+        tokio::select! {
+            frame = frames.recv() => match frame {
+                Some(Ok(Some(frame))) => match frame.kind {
+                    attach::DATA => {
+                        alt.see(&frame.payload);
+                        platform::write_output(&frame.payload)?;
+                    }
+                    attach::EXIT => {
+                        let event: ExitEvent = serde_json::from_slice(&frame.payload)
+                            .unwrap_or(ExitEvent { exit_code: None });
+                        return Ok(Outcome::Exited(event.exit_code));
+                    }
+                    _ => {}
+                },
+                _ => return Ok(Outcome::Lost),
+            },
+            keys = keys.recv() => {
+                let Some(bytes) = keys else {
+                    frame::write(&mut writer, attach::DETACH, &[]).await?;
+                    return Ok(Outcome::Detached);
+                };
+                match find_detach(&bytes) {
+                    Some(at) => {
+                        if at > 0 {
+                            frame::write(&mut writer, attach::DATA, &bytes[..at]).await?;
+                        }
+                        frame::write(&mut writer, attach::DETACH, &[]).await?;
+                        let _ = writer.flush().await;
+                        return Ok(Outcome::Detached);
+                    }
+                    None => frame::write(&mut writer, attach::DATA, &bytes).await?,
+                }
+            },
+            _ = tick.tick() => {
+                if let Some(now) = platform::terminal_size()
+                    && now != size
+                {
+                    size = now;
+                    let mut payload = size.0.to_le_bytes().to_vec();
+                    payload.extend_from_slice(&size.1.to_le_bytes());
+                    frame::write(&mut writer, attach::RESIZE, &payload).await?;
+                }
+            }
+        }
+    }
+}
+
+/// Follows whether the program switched the terminal to its alternate screen.
+#[derive(Default)]
+struct AltScreen {
+    active: bool,
+    /// The end of the previous chunk, for a switch split across two chunks.
+    tail: Vec<u8>,
+}
+
+impl AltScreen {
+    const SWITCHES: [(&[u8], bool); 6] = [
+        (b"\x1b[?1049h", true),
+        (b"\x1b[?1049l", false),
+        (b"\x1b[?1047h", true),
+        (b"\x1b[?1047l", false),
+        (b"\x1b[?47h", true),
+        (b"\x1b[?47l", false),
+    ];
+
+    fn see(&mut self, data: &[u8]) {
+        let mut buf = std::mem::take(&mut self.tail);
+        buf.extend_from_slice(data);
+        let last = Self::SWITCHES
+            .iter()
+            .filter_map(|(pattern, on)| {
+                buf.windows(pattern.len())
+                    .rposition(|w| w == *pattern)
+                    .map(|at| (at, *on))
+            })
+            .max_by_key(|(at, _)| *at);
+        if let Some((_, on)) = last {
+            self.active = on;
+        }
+        let keep = buf.len().min(7);
+        self.tail = buf[buf.len() - keep..].to_vec();
+    }
+}
+
+/// Where ctrl+] appears in key input: as the plain control byte, as a Windows
+/// console key record (win32-input-mode) or as a kitty keyboard sequence.
+fn find_detach(bytes: &[u8]) -> Option<usize> {
+    let mut found = bytes.iter().position(|&b| b == 0x1d);
+    let mut i = 0;
+    while i + 1 < bytes.len() {
+        if bytes[i] == 0x1b && bytes[i + 1] == b'[' {
+            let start = i;
+            let mut j = i + 2;
+            while j < bytes.len() && (bytes[j].is_ascii_digit() || bytes[j] == b';') {
+                j += 1;
+            }
+            if j < bytes.len() {
+                let params: Vec<&[u8]> = bytes[i + 2..j].split(|&b| b == b';').collect();
+                let is_detach = match bytes[j] {
+                    // Vk;Sc;Uc;Kd;Cs;Rc_ with Uc = 0x1d and the key pressed.
+                    b'_' => params.len() >= 4 && params[2] == b"29" && params[3] == b"1",
+                    b'u' => params.len() >= 2 && params[0] == b"93" && params[1] == b"5",
+                    _ => false,
+                };
+                if is_detach {
+                    found = Some(found.map_or(start, |f| f.min(start)));
+                    break;
+                }
+            }
+            i = j.max(i + 1);
+        } else {
+            i += 1;
+        }
+    }
+    found
+}
+
+/// A small program for the end-to-end tests: prints its size and echoes lines.
+fn test_program() -> Result<i32> {
+    let size = || platform::terminal_size().unwrap_or((0, 0));
+    let mut out = std::io::stdout();
+    let (cols, rows) = size();
+    writeln!(out, "ready {cols}x{rows} ğüşİ 🙂 日本")?;
+    out.flush()?;
+    for line in std::io::stdin().lock().lines() {
+        let line = line?;
+        let line = line.trim();
+        if line == "size" {
+            let (cols, rows) = size();
+            writeln!(out, "size {cols}x{rows}")?;
+        } else if let Some(code) = line.strip_prefix("exit ") {
+            return Ok(code.trim().parse().unwrap_or(1));
+        } else {
+            writeln!(out, "echo: {line}")?;
+        }
+        out.flush()?;
+    }
+    Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{AltScreen, find_detach};
+
+    #[test]
+    fn alternate_screen_is_followed() {
+        let mut alt = AltScreen::default();
+        alt.see(b"text\x1b[?1049hfull screen");
+        assert!(alt.active);
+        alt.see(b"\x1b[?10");
+        alt.see(b"49l back");
+        assert!(!alt.active);
+        alt.see(b"\x1b[?47h\x1b[?47l\x1b[?1049h");
+        assert!(alt.active);
+    }
+
+    #[test]
+    fn detach_key_is_found() {
+        assert_eq!(find_detach(b"ab\x1dcd"), Some(2));
+        assert_eq!(find_detach(b"abc"), None);
+        // win32-input-mode key record for ctrl+], pressed.
+        assert_eq!(find_detach(b"x\x1b[221;27;29;1;8;1_"), Some(1));
+        // The same key released does not detach.
+        assert_eq!(find_detach(b"\x1b[221;27;29;0;8;1_"), None);
+        // kitty keyboard protocol.
+        assert_eq!(find_detach(b"\x1b[93;5u"), Some(0));
+        assert_eq!(find_detach(b"\x1b[A\x1b[93;5u"), Some(3));
+    }
+}

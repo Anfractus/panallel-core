@@ -2,13 +2,13 @@
 
 **Terminals that keep running.**
 
-panallel-core is the terminal engine behind [Panallel](https://github.com/Anfractus/Panallel). It runs your shells, programs and coding agents in terminals that outlive the window that opened them. Close the app, restart it, even update the engine itself: your programs keep running, and you pick up exactly where you left off.
+panallel-core is the terminal engine behind [Panallel](https://github.com/Anfractus/panallel). It runs your shells, programs and coding agents in terminals that outlive the window that opened them. Close the app, restart it, even update the engine itself: your programs keep running, and you pick up exactly where you left off.
 
 It draws nothing on its own. Panallel and any other client connect to it through a small local API, so you can build your own tools on top of it too.
 
 panallel-core is built by [Anfractus](https://github.com/Anfractus).
 
-> **Status:** under active development. There is no usable release yet. Star or watch the repository to follow along.
+> **Status:** early preview. Persistent local terminals work today on Windows, macOS and Linux; remote machines, files and status reports are next. There are no prebuilt releases yet. Star or watch the repository to follow along.
 
 ## Highlights
 
@@ -22,24 +22,51 @@ panallel-core is built by [Anfractus](https://github.com/Anfractus).
 - **Private and local.** Only your user account can connect. Terminal input and output are never written to logs.
 - **First-class on Windows, macOS and Linux.**
 
-## Planned command line
+## Command line
 
 ```sh
+panallel-core run                        # open your shell in a terminal that keeps running
 panallel-core run --bg -- npm run dev    # start a program in a background terminal
 panallel-core ls                         # list your terminals
-panallel-core attach <id>                # jump in (ctrl+] to detach)
+panallel-core attach <id>                # jump back in (ctrl+] to detach)
 panallel-core read <id> --lines 50       # print the latest output
-panallel-core kill <id>
+panallel-core kill <id>                  # end a terminal and its program
+panallel-core server stop                # stop the engine; your programs keep running
+```
 
+Close the window, open a new one and run `panallel-core ls`: your terminals are
+still there. The engine starts on its own the first time you need it.
+
+Coming next:
+
+```sh
 panallel-core machine add user@host --name my-vps   # add your own server over SSH
 panallel-core run --on my-vps --bg -- npm test       # run it there, keep it running
 ```
 
+## For developers
+
+Everything the command line does goes through the local API: JSON-RPC 2.0, one
+message per line, with a binary stream for attached terminals. See
+[docs/protocol.md](docs/protocol.md), or run `panallel-core schema` for the JSON
+Schema of every method.
+
 ## Building from source
 
-You need the stable Rust toolchain.
+You need Rust 1.96 or newer.
 
 ```sh
-cargo build
+cargo build --release
 cargo test
 ```
+
+- **Windows:** nothing else to install. The repository's `.cargo/config.toml`
+  links the screen engine's prebuilt library with the `rust-lld` linker that
+  ships with Rust.
+- **macOS:** nothing else to install.
+- **Linux:** the screen engine is compiled from source and needs
+  [Zig](https://ziglang.org) 0.17 on your `PATH` (or in the `ZIG` environment
+  variable).
+
+The first build downloads the screen engine's pinned, checksum-verified sources
+or prebuilt library.

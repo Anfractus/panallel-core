@@ -1,0 +1,10 @@
+# The screen engine library: on Windows, link its official prebuilt build with
+# the rust-lld linker that ships with Rust, instead of compiling it with Zig.
+[env]
+GHOSTTY_VT_PREBUILT_MSVC = "1"
+
+[target.x86_64-pc-windows-msvc]
+linker = "rust-lld"
+
+[target.aarch64-pc-windows-msvc]
+linker = "rust-lld"
