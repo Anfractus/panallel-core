@@ -51,6 +51,10 @@ message per line, with a binary stream for attached terminals. See
 [docs/protocol.md](docs/protocol.md), or run `panallel-core schema` for the JSON
 Schema of every method.
 
+Apps can also run `panallel-core connect` and talk to the engine over its
+standard input and output: it starts the engine when needed and checks that the
+connection is really yours before passing anything through.
+
 ## Building from source
 
 You need Rust 1.96 or newer.

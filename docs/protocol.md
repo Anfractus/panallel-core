@@ -24,6 +24,16 @@ sending anything. On Unix the socket lives in a folder only the user can enter.
 If nothing is listening, start the server with `panallel-core server start` (the
 command line does this on its own when needed).
 
+### Through the command line
+
+Clients that cannot make the Windows check themselves can run
+`panallel-core connect`. It starts the server when needed, connects and checks
+it, then passes bytes unchanged between its standard input and output and the
+server: everything below works the same through it. It exits when either side
+closes, so keep its standard input open while waiting for answers. With
+`--no-start` it exits with code 3 instead of starting a server that is not
+running.
+
 ## Messages
 
 Each message is one line of JSON-RPC 2.0, ended by `\n`. Requests without an

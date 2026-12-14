@@ -16,7 +16,7 @@ use panallel_core::protocol::{
     AttachParams, Empty, ExitEvent, IdParams, ListParams, ListResult, ReadFormat, ReadParams,
     ReadResult, StartParams, StopParams, TerminalInfo, TerminalStatus, attach,
 };
-use tokio::io::{AsyncWriteExt, BufReader};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
 
 #[derive(Parser)]
@@ -76,6 +76,15 @@ enum Command {
         #[command(subcommand)]
         action: ServerAction,
     },
+    /// Connect standard input and output to the server, for apps
+    ///
+    /// Starts the server if needed and checks it, then passes bytes unchanged in
+    /// both directions. Exits when either side closes.
+    Connect {
+        /// Exit with code 3 instead of starting the server when it is not running
+        #[arg(long)]
+        no_start: bool,
+    },
     /// Print the API's JSON Schema
     Schema,
     #[command(hide = true)]
@@ -120,6 +129,15 @@ fn run(cli: Cli) -> Result<i32> {
             action: ServerAction::Run,
         } => panallel_core::server::run(&paths).map(|()| 0),
         Command::TestProgram => test_program(),
+        Command::Connect { no_start } => {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?;
+            let code = runtime.block_on(connect_stdio(&paths, !no_start));
+            // A read of standard input may still be waiting; don't wait for it.
+            runtime.shutdown_background();
+            code
+        }
         Command::Schema => {
             let schema = panallel_core::protocol::schema();
             println!("{}", serde_json::to_string_pretty(&schema)?);
@@ -211,8 +229,60 @@ async fn client_command(paths: &Paths, command: Command) -> Result<i32> {
             Ok(0)
         }
         Command::Server { action } => server_command(paths, action).await,
-        Command::Schema | Command::Holder | Command::TestProgram => unreachable!(),
+        Command::Schema | Command::Holder | Command::TestProgram | Command::Connect { .. } => {
+            unreachable!()
+        }
     }
+}
+
+/// Relays bytes between standard input/output and the server. Apps that cannot
+/// check who serves the pipe themselves talk to the server through this.
+async fn connect_stdio(paths: &Paths, autostart: bool) -> Result<i32> {
+    let stream = match client::open(paths, autostart).await {
+        Ok(stream) => stream,
+        Err(e) if e.is::<NotRunning>() => {
+            eprintln!("panallel-core: {e}");
+            return Ok(3);
+        }
+        Err(e) => return Err(e),
+    };
+    let (mut from_server, mut to_server) = tokio::io::split(stream);
+    let upstream = async {
+        let mut stdin = tokio::io::stdin();
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            match stdin.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if to_server.write_all(&buf[..n]).await.is_err()
+                        || to_server.flush().await.is_err()
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+    };
+    let downstream = async {
+        let mut stdout = tokio::io::stdout();
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            match from_server.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if stdout.write_all(&buf[..n]).await.is_err() || stdout.flush().await.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    };
+    // Named pipes cannot be half-closed, so the connection ends with either side.
+    tokio::select! {
+        () = upstream => {}
+        () = downstream => {}
+    }
+    Ok(0)
 }
 
 async fn server_command(paths: &Paths, action: ServerAction) -> Result<i32> {

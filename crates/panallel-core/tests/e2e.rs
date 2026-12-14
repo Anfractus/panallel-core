@@ -450,3 +450,63 @@ async fn stop_all_ends_everything() {
     assert!(!panallel_core::client::is_running(&env.paths).await);
     assert!(!panallel_core::client::holder_is_running(&env.paths).await);
 }
+
+/// Waits for a child process, failing the test if it takes too long.
+fn wait_child(child: &mut std::process::Child) -> std::process::ExitStatus {
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            return status;
+        }
+        assert!(Instant::now() < deadline, "the process did not exit");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn connect_relays_standard_input_and_output() {
+    use std::io::{BufRead, Write};
+    use std::process::Stdio;
+
+    let env = Env::new();
+    let mut child = Command::new(EXE)
+        .arg("connect")
+        .env("PANALLEL_CORE_HOME", &env.paths.home)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = std::io::BufReader::new(child.stdout.take().unwrap());
+    stdin
+        .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"hello\",\"params\":{\"client\":\"test\"}}\n")
+        .unwrap();
+    stdin
+        .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"terminal.list\",\"params\":{}}\n")
+        .unwrap();
+    stdin.flush().unwrap();
+    let mut hello = String::new();
+    stdout.read_line(&mut hello).unwrap();
+    let hello: serde_json::Value = serde_json::from_str(&hello).unwrap();
+    assert_eq!(hello["result"]["protocol"], 1);
+    let mut list = String::new();
+    stdout.read_line(&mut list).unwrap();
+    let list: serde_json::Value = serde_json::from_str(&list).unwrap();
+    assert_eq!(list["id"], 2);
+    assert!(list["result"]["terminals"].is_array());
+    // Closing standard input ends the connection.
+    drop(stdin);
+    assert!(wait_child(&mut child).success());
+}
+
+#[test]
+fn connect_without_start_reports_a_stopped_server() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = Command::new(EXE)
+        .args(["connect", "--no-start"])
+        .env("PANALLEL_CORE_HOME", dir.path().join("home"))
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(3));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("not running"));
+}

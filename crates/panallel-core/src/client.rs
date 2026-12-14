@@ -33,13 +33,7 @@ pub struct Client {
 impl Client {
     /// Connects to the server. With `autostart`, starts it first if needed.
     pub async fn connect(paths: &Paths, autostart: bool) -> Result<Self> {
-        let endpoint = paths.server_endpoint();
-        let stream = match ipc::connect(&endpoint).await {
-            Ok(stream) => stream,
-            Err(e) if ipc::is_not_running(&e) && autostart => start_server(paths).await?,
-            Err(e) if ipc::is_not_running(&e) => return Err(NotRunning.into()),
-            Err(e) => return Err(e).context("cannot reach the panallel-core server"),
-        };
+        let stream = open(paths, autostart).await?;
         let mut client = Self {
             conn: BufReader::new(stream),
             next_id: 1,
@@ -105,6 +99,17 @@ impl Client {
     /// The connection, for switching to frames after `terminal.attach`.
     pub fn into_stream(self) -> BufReader<BoxStream> {
         self.conn
+    }
+}
+
+/// Opens a connection to the server, checked as [`ipc::connect`] does, without
+/// sending anything. With `autostart`, starts the server first if needed.
+pub async fn open(paths: &Paths, autostart: bool) -> Result<BoxStream> {
+    match ipc::connect(&paths.server_endpoint()).await {
+        Ok(stream) => Ok(stream),
+        Err(e) if ipc::is_not_running(&e) && autostart => start_server(paths).await,
+        Err(e) if ipc::is_not_running(&e) => Err(NotRunning.into()),
+        Err(e) => Err(e).context("cannot reach the panallel-core server"),
     }
 }
 
