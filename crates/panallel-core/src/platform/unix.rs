@@ -84,19 +84,27 @@ impl Drop for RawTerminal {
 }
 
 /// Reads key input from the terminal.
-#[derive(Default)]
-pub struct InputReader;
+pub struct InputReader {
+    buf: Box<[u8]>,
+}
+
+impl Default for InputReader {
+    fn default() -> Self {
+        Self {
+            buf: vec![0u8; 4096].into_boxed_slice(),
+        }
+    }
+}
 
 impl InputReader {
     /// Blocks until input arrives. Returns an empty vector only at end of input.
     pub fn read(&mut self) -> io::Result<Vec<u8>> {
-        let mut buf = vec![0u8; 4096];
+        let buf = &mut self.buf;
         loop {
             // SAFETY: `buf` holds `buf.len()` bytes.
             let n = unsafe { libc::read(libc::STDIN_FILENO, buf.as_mut_ptr().cast(), buf.len()) };
             if n >= 0 {
-                buf.truncate(n as usize);
-                return Ok(buf);
+                return Ok(buf[..n as usize].to_vec());
             }
             let err = io::Error::last_os_error();
             if err.kind() != io::ErrorKind::Interrupted {
