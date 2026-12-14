@@ -37,6 +37,10 @@ pub fn spawn_detached(cmd: &mut Command) -> io::Result<Child> {
     cmd.spawn()
 }
 
+/// Nothing to do on Unix: the terminal library resets signal handling for
+/// every program it starts, so Ctrl+C works there.
+pub fn allow_ctrl_c() {}
+
 /// The size of the terminal this process runs in.
 pub fn terminal_size() -> Option<(u16, u16)> {
     for fd in [libc::STDOUT_FILENO, libc::STDIN_FILENO] {

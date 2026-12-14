@@ -132,6 +132,7 @@ pub fn run(paths: &Paths) -> Result<()> {
         return Ok(());
     };
     crate::logging::init(paths, "holder");
+    crate::platform::allow_ctrl_c();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()

@@ -260,6 +260,17 @@ async fn runs_reads_writes_resizes_and_exits() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn ctrl_c_reaches_the_program() {
+    let env = Env::new();
+    let mut client = env.client().await;
+    let term = start(&mut client, None).await;
+    wait_for(&mut client, &term.id, "ready").await;
+    write(&mut client, &term.id, "\x03").await;
+    let ended = wait_exited(&mut client, &term.id).await;
+    assert_ne!(ended.exit_code, Some(0));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn programs_survive_a_server_crash() {
     let env = Env::new();
     let mut client = env.client().await;

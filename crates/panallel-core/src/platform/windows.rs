@@ -22,7 +22,7 @@ use windows_sys::Win32::System::Console::{
     ENABLE_PROCESSED_OUTPUT, ENABLE_QUICK_EDIT_MODE, ENABLE_VIRTUAL_TERMINAL_INPUT,
     ENABLE_VIRTUAL_TERMINAL_PROCESSING, GetConsoleCP, GetConsoleMode, GetConsoleOutputCP,
     GetConsoleScreenBufferInfo, GetStdHandle, ReadConsoleW, STD_ERROR_HANDLE, STD_INPUT_HANDLE,
-    STD_OUTPUT_HANDLE, SetConsoleCP, SetConsoleMode, SetConsoleOutputCP,
+    STD_OUTPUT_HANDLE, SetConsoleCP, SetConsoleCtrlHandler, SetConsoleMode, SetConsoleOutputCP,
 };
 use windows_sys::Win32::System::Pipes::GetNamedPipeServerProcessId;
 use windows_sys::Win32::System::Threading::{
@@ -219,6 +219,14 @@ pub fn spawn_detached(cmd: &mut Command) -> io::Result<Child> {
         }
         other => other,
     }
+}
+
+/// Lets the programs started from here be stopped with Ctrl+C. A process
+/// started in a new process group ignores Ctrl+C, as `spawn_detached` does, and
+/// every program it starts would inherit that.
+pub fn allow_ctrl_c() {
+    // SAFETY: changes only this process's own Ctrl+C setting, which its children inherit.
+    unsafe { SetConsoleCtrlHandler(None, 0) };
 }
 
 /// Nothing to do on Windows: the folder lives in the user's own profile.
