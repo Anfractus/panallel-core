@@ -74,3 +74,17 @@ cargo test
 
 The first build downloads the screen engine's pinned, checksum-verified sources
 or prebuilt library.
+
+## Contributing
+
+Bug reports, ideas and pull requests are welcome. See
+[CONTRIBUTING.md](CONTRIBUTING.md) to get started.
+
+## License
+
+Copyright 2026 Anfractus.
+
+panallel-core is open source under the
+[GNU Affero General Public License v3.0](LICENSE) (AGPL-3.0-only).
+"panallel-core", "Panallel" and "Anfractus" are trademarks of Anfractus; see the
+[trademark policy](TRADEMARKS.md).

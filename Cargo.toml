@@ -8,6 +8,7 @@ edition = "2024"
 rust-version = "1.96"
 publish = false
 repository = "https://github.com/Anfractus/panallel-core"
+license = "AGPL-3.0-only"
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
