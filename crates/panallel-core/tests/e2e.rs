@@ -29,12 +29,18 @@ struct Env {
 
 impl Env {
     fn new() -> Self {
-        let dir = tempfile::tempdir().unwrap();
-        let paths = Paths::with_home(dir.path().join("home")).unwrap();
-        let env = Self { dir, paths };
+        let env = Self::without_server();
         let out = env.cli(&["server", "start"]);
         assert!(out.status.success(), "server start failed: {out:?}");
         env
+    }
+
+    /// A state folder with no server running yet. Only panallel-core itself
+    /// may start one there, never the test program.
+    fn without_server() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::with_home(dir.path().join("home")).unwrap();
+        Self { dir, paths }
     }
 
     fn cli(&self, args: &[&str]) -> Output {
@@ -887,6 +893,9 @@ fn wait_child(child: &mut std::process::Child) -> std::process::ExitStatus {
     }
 }
 
+const HELLO: &[u8] =
+    b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"hello\",\"params\":{\"client\":\"test\"}}\n";
+
 #[test]
 fn connect_relays_standard_input_and_output() {
     use std::io::{BufRead, Write};
@@ -902,9 +911,7 @@ fn connect_relays_standard_input_and_output() {
         .unwrap();
     let mut stdin = child.stdin.take().unwrap();
     let mut stdout = std::io::BufReader::new(child.stdout.take().unwrap());
-    stdin
-        .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"hello\",\"params\":{\"client\":\"test\"}}\n")
-        .unwrap();
+    stdin.write_all(HELLO).unwrap();
     stdin
         .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"terminal.list\",\"params\":{}}\n")
         .unwrap();
@@ -933,4 +940,120 @@ fn connect_without_start_reports_a_stopped_server() {
         .unwrap();
     assert_eq!(out.status.code(), Some(3));
     assert!(String::from_utf8_lossy(&out.stderr).contains("not running"));
+}
+
+/// Set for the copy of this test program that runs `relay`.
+const RELAY_ENV: &str = "PANALLEL_CORE_TEST_RELAY";
+
+/// Stands between a test and `panallel-core connect`, as an app relaying the
+/// connection does: it starts `connect` with pipes of its own and copies bytes
+/// both ways. Its own standard input and output stay inheritable, so on
+/// Windows every program it starts gets them too.
+#[test]
+#[ignore = "a helper process for a_server_started_through_a_relay_keeps_none_of_its_pipes"]
+fn relay() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    if std::env::var_os(RELAY_ENV).is_none() {
+        return;
+    }
+    let mut child = Command::new(EXE)
+        .arg("connect")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut to_connect = child.stdin.take().unwrap();
+    let mut from_connect = child.stdout.take().unwrap();
+    // Ends when the test closes our input; closing the pipe then ends `connect`.
+    std::thread::spawn(move || {
+        let _ = std::io::copy(&mut std::io::stdin().lock(), &mut to_connect);
+    });
+    let mut out = std::io::stdout().lock();
+    std::io::copy(&mut from_connect, &mut out).unwrap();
+    out.flush().unwrap();
+    assert!(wait_child(&mut child).success());
+}
+
+/// Whether the output holds the answer to `HELLO`.
+fn answered_hello(output: &[u8]) -> bool {
+    String::from_utf8_lossy(output).lines().any(|line| {
+        serde_json::from_str::<serde_json::Value>(line)
+            .is_ok_and(|v| v["id"] == 1 && v["result"]["protocol"] == 1)
+    })
+}
+
+/// Apps may start `connect` from a program whose own pipes go to every program
+/// it starts, as Node.js does on Windows. The server that `connect` starts in
+/// the background must not keep them: whoever reads that program's output
+/// would wait for an end that comes only when the server stops.
+#[test]
+fn a_server_started_through_a_relay_keeps_none_of_its_pipes() {
+    use std::io::{Read, Write};
+    use std::process::Stdio;
+    use std::sync::mpsc::{self, RecvTimeoutError};
+
+    let env = Env::without_server();
+    let mut relay = Command::new(std::env::current_exe().unwrap())
+        .args(["relay", "--exact", "--ignored", "--nocapture"])
+        .args(["--test-threads=1", "--quiet"])
+        .env(RELAY_ENV, "1")
+        .env("PANALLEL_CORE_HOME", &env.paths.home)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = relay.stdin.take().unwrap();
+    let mut stdout = relay.stdout.take().unwrap();
+    // The channel closes when the relay's output ends.
+    let (chunks, received) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 4096];
+        while let Ok(n @ 1..) = stdout.read(&mut buf) {
+            if chunks.send(buf[..n].to_vec()).is_err() {
+                break;
+            }
+        }
+    });
+    stdin.write_all(HELLO).unwrap();
+    stdin.flush().unwrap();
+
+    // `connect` starts the server, which answers.
+    let mut output = Vec::new();
+    let deadline = Instant::now() + TIMEOUT;
+    while !answered_hello(&output) {
+        match received.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(chunk) => output.extend(chunk),
+            Err(e) => panic!(
+                "no answer to hello ({e}); the relay wrote:\n{}",
+                String::from_utf8_lossy(&output)
+            ),
+        }
+    }
+
+    // Closing the relay's input ends `connect`, then the relay: its output ends too.
+    drop(stdin);
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        match received.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(chunk) => output.extend(chunk),
+            Err(RecvTimeoutError::Disconnected) => break,
+            Err(RecvTimeoutError::Timeout) => {
+                let _ = relay.kill();
+                panic!("the relay's output did not end: a background process keeps its pipe");
+            }
+        }
+    }
+    assert!(
+        wait_child(&mut relay).success(),
+        "the relay failed; it wrote:\n{}",
+        String::from_utf8_lossy(&output)
+    );
+    // The server lives on after the programs that started it.
+    let status = env.cli(&["server", "status"]);
+    assert!(
+        String::from_utf8_lossy(&status.stdout).contains("The server is running"),
+        "{status:?}"
+    );
 }

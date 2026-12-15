@@ -1,7 +1,7 @@
 //! Starting the background processes.
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 use anyhow::{Context, Result, bail};
 
@@ -18,10 +18,7 @@ pub fn spawn_background(paths: &Paths, args: &[&str]) -> Result<()> {
     cmd.args(args)
         .env(HOME_ENV, &paths.home)
         // Do not keep the caller's folder busy.
-        .current_dir(&paths.home)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .current_dir(&paths.home);
     crate::platform::spawn_detached(&mut cmd)
         .with_context(|| format!("cannot start {}", exe.display()))?;
     Ok(())

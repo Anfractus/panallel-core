@@ -4,7 +4,7 @@ use std::io::{self, Write};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
-use std::process::{Child, Command};
+use std::process::{Command, Stdio};
 
 use anyhow::{Context, bail};
 
@@ -23,8 +23,12 @@ pub fn secure_dir(dir: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Starts a process in its own session so it outlives this one and its terminal.
-pub fn spawn_detached(cmd: &mut Command) -> io::Result<Child> {
+/// Starts a process in its own session so it outlives this one and its
+/// terminal. Its standard input and output go to the null device.
+pub fn spawn_detached(cmd: &mut Command) -> io::Result<()> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
     // SAFETY: setsid is async-signal-safe.
     unsafe {
         cmd.pre_exec(|| {
@@ -34,7 +38,8 @@ pub fn spawn_detached(cmd: &mut Command) -> io::Result<Child> {
             Ok(())
         });
     }
-    cmd.spawn()
+    // Not waited for: it runs on after this process.
+    cmd.spawn().map(drop)
 }
 
 /// Nothing to do on Unix: the terminal library resets signal handling for

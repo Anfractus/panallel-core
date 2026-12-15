@@ -1,13 +1,16 @@
 //! Windows: pipe security, detached processes and the console.
 
-use std::ffi::c_void;
+use std::collections::BTreeMap;
+use std::ffi::{OsStr, OsString, c_void};
 use std::io;
+use std::marker::PhantomData;
+use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
-use std::process::{Child, Command};
-use std::ptr::null_mut;
+use std::process::Command;
+use std::ptr::{null, null_mut};
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, FILETIME, HANDLE, HANDLE_FLAG_INHERIT, LocalFree, SetHandleInformation,
+    CloseHandle, FILETIME, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, LocalFree,
     WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::Authorization::{
@@ -17,19 +20,25 @@ use windows_sys::Win32::Security::{
     EqualSid, GetTokenInformation, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES,
     TOKEN_ELEVATION, TOKEN_QUERY, TOKEN_USER, TokenElevation, TokenUser,
 };
-use windows_sys::Win32::Storage::FileSystem::WriteFile;
+use windows_sys::Win32::Storage::FileSystem::{
+    CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, WriteFile,
+};
 use windows_sys::Win32::System::Console::{
     CONSOLE_MODE, CONSOLE_SCREEN_BUFFER_INFO, DISABLE_NEWLINE_AUTO_RETURN, ENABLE_EXTENDED_FLAGS,
     ENABLE_PROCESSED_OUTPUT, ENABLE_QUICK_EDIT_MODE, ENABLE_VIRTUAL_TERMINAL_INPUT,
     ENABLE_VIRTUAL_TERMINAL_PROCESSING, GetConsoleCP, GetConsoleMode, GetConsoleOutputCP,
-    GetConsoleScreenBufferInfo, GetStdHandle, ReadConsoleW, STD_ERROR_HANDLE, STD_INPUT_HANDLE,
-    STD_OUTPUT_HANDLE, SetConsoleCP, SetConsoleCtrlHandler, SetConsoleMode, SetConsoleOutputCP,
+    GetConsoleScreenBufferInfo, GetStdHandle, ReadConsoleW, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+    SetConsoleCP, SetConsoleCtrlHandler, SetConsoleMode, SetConsoleOutputCP,
 };
 use windows_sys::Win32::System::Pipes::GetNamedPipeServerProcessId;
 use windows_sys::Win32::System::Threading::{
-    CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP, DETACHED_PROCESS, GetCurrentProcess,
-    GetProcessTimes, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
-    PROCESS_SYNCHRONIZE, WaitForSingleObject,
+    CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP, CREATE_UNICODE_ENVIRONMENT,
+    CreateProcessW, DETACHED_PROCESS, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT,
+    GetCurrentProcess, GetProcessTimes, InitializeProcThreadAttributeList,
+    LPPROC_THREAD_ATTRIBUTE_LIST, OpenProcess, OpenProcessToken, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+    PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
+    PROCESS_SYNCHRONIZE, STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW,
+    UpdateProcThreadAttribute, WaitForSingleObject,
 };
 
 const CP_UTF8: u32 = 65001;
@@ -198,29 +207,283 @@ pub fn pipe_server_is_current_user(pipe: std::os::windows::io::RawHandle) -> io:
 }
 
 /// Starts a process with no console that outlives this one, even when this
-/// one runs inside a job that ends with its window.
-pub fn spawn_detached(cmd: &mut Command) -> io::Result<Child> {
-    use std::os::windows::process::CommandExt;
-    // A started process inherits every inheritable handle, including the pipes
-    // this process writes its output to. A long-lived child holding them would
-    // keep whoever reads our output waiting for an end that never comes.
-    for which in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
-        let handle = std_handle(which);
-        if !handle.is_null() {
-            // SAFETY: changes only the inherit flag of our own handle; fails harmlessly on console handles.
-            unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) };
+/// one runs inside a job that ends with its window. It takes the program,
+/// arguments, environment changes and folder of `cmd`; its standard input and
+/// output go to the null device, and it inherits no other handle.
+///
+/// `Command::spawn` would pass on every inheritable handle, among them ones
+/// this process got from its parent and never uses, such as the pipes of a
+/// program that started us with pipes of its own. A long-lived process
+/// holding them would keep whoever reads those pipes waiting for an end that
+/// never comes.
+pub fn spawn_detached(cmd: &mut Command) -> io::Result<()> {
+    let program = wide_nul(cmd.get_program())?;
+    let line = command_line(cmd)?;
+    let environment = environment_block(cmd)?;
+    let folder = cmd
+        .get_current_dir()
+        .map(|dir| wide_nul(dir.as_os_str()))
+        .transpose()?;
+    // The only handles the process inherits: its standard ones.
+    let devices = [
+        open_null(GENERIC_READ)?,
+        open_null(GENERIC_WRITE)?,
+        open_null(GENERIC_WRITE)?,
+    ];
+    let handles = devices.each_ref().map(|h| h.0);
+    let attributes = InheritOnly::new(&handles)?;
+    let mut startup = STARTUPINFOEXW::default();
+    startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
+    startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    [
+        startup.StartupInfo.hStdInput,
+        startup.StartupInfo.hStdOutput,
+        startup.StartupInfo.hStdError,
+    ] = handles;
+    startup.lpAttributeList = attributes.as_ptr();
+
+    let create = |flags: PROCESS_CREATION_FLAGS| {
+        // CreateProcessW may write to the command line.
+        let mut line = line.clone();
+        let mut info = PROCESS_INFORMATION::default();
+        // SAFETY: the strings are NUL-terminated, the environment block ends in
+        // two NULs, and the handles and attribute list live until the call returns.
+        let ok = unsafe {
+            CreateProcessW(
+                program.as_ptr(),
+                line.as_mut_ptr(),
+                null(),
+                null(),
+                // Inherit, but only the handles in the attribute list.
+                1,
+                flags | EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT,
+                environment.as_ptr().cast(),
+                folder.as_ref().map_or(null(), |f| f.as_ptr()),
+                (&raw const startup).cast::<STARTUPINFOW>(),
+                &mut info,
+            )
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
         }
-    }
+        drop((OwnedHandle(info.hProcess), OwnedHandle(info.hThread)));
+        Ok(())
+    };
     let base = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP;
-    cmd.creation_flags(base | CREATE_BREAKAWAY_FROM_JOB);
-    match cmd.spawn() {
+    match create(base | CREATE_BREAKAWAY_FROM_JOB) {
         // The job does not allow breaking away: start inside it.
-        Err(e) if e.raw_os_error() == Some(ERROR_ACCESS_DENIED) => {
-            cmd.creation_flags(base);
-            cmd.spawn()
-        }
+        Err(e) if e.raw_os_error() == Some(ERROR_ACCESS_DENIED) => create(base),
         other => other,
     }
+}
+
+/// A list of attributes for a new process that names the only handles it
+/// inherits. The handles must stay open until the process has started.
+struct InheritOnly<'a> {
+    list: LPPROC_THREAD_ATTRIBUTE_LIST,
+    /// Where the list lives, aligned for it.
+    _storage: Vec<u64>,
+    _handles: PhantomData<&'a [HANDLE]>,
+}
+
+impl<'a> InheritOnly<'a> {
+    fn new(handles: &'a [HANDLE]) -> io::Result<Self> {
+        let mut size = 0usize;
+        // SAFETY: a size query with no list; it fails by design and sets `size`.
+        unsafe { InitializeProcThreadAttributeList(null_mut(), 1, 0, &mut size) };
+        if size == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut storage = vec![0u64; size.div_ceil(8)];
+        let ptr: LPPROC_THREAD_ATTRIBUTE_LIST = storage.as_mut_ptr().cast();
+        // SAFETY: `storage` holds at least `size` bytes.
+        if unsafe { InitializeProcThreadAttributeList(ptr, 1, 0, &mut size) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // From here on, dropping the list deletes it.
+        let list = Self {
+            list: ptr,
+            _storage: storage,
+            _handles: PhantomData,
+        };
+        // SAFETY: the list was initialized above; it keeps a pointer to
+        // `handles`, which the lifetime keeps alive for as long as the list.
+        let ok = unsafe {
+            UpdateProcThreadAttribute(
+                list.as_ptr(),
+                0,
+                PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
+                handles.as_ptr().cast(),
+                size_of_val(handles),
+                null_mut(),
+                null(),
+            )
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(list)
+    }
+
+    fn as_ptr(&self) -> LPPROC_THREAD_ATTRIBUTE_LIST {
+        self.list
+    }
+}
+
+impl Drop for InheritOnly<'_> {
+    fn drop(&mut self) {
+        // SAFETY: the list was initialized in `new` and is deleted once.
+        unsafe { DeleteProcThreadAttributeList(self.as_ptr()) };
+    }
+}
+
+/// An inheritable handle to the null device, as the list of handles to
+/// inherit requires. A program started meanwhile from another thread may get
+/// it too; it keeps nothing open that anyone waits on.
+fn open_null(access: u32) -> io::Result<OwnedHandle> {
+    let name = wide_nul(OsStr::new("NUL"))?;
+    let security = SECURITY_ATTRIBUTES {
+        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: null_mut(),
+        bInheritHandle: 1,
+    };
+    // SAFETY: `name` is NUL-terminated and `security` lives through the call.
+    let handle = unsafe {
+        CreateFileW(
+            name.as_ptr(),
+            access,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            &security,
+            OPEN_EXISTING,
+            0,
+            null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(OwnedHandle(handle))
+}
+
+fn invalid_input(what: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, format!("{what} holds a NUL"))
+}
+
+/// `text` as UTF-16 with a closing NUL.
+fn wide_nul(text: &OsStr) -> io::Result<Vec<u16>> {
+    let mut wide: Vec<u16> = text.encode_wide().collect();
+    if wide.contains(&0) {
+        return Err(invalid_input("a program, path or argument"));
+    }
+    wide.push(0);
+    Ok(wide)
+}
+
+const QUOTE: u16 = b'"' as u16;
+const BACKSLASH: u16 = b'\\' as u16;
+
+/// The command line of `cmd`, quoted so that programs split it back into the
+/// same arguments, and NUL-terminated.
+fn command_line(cmd: &Command) -> io::Result<Vec<u16>> {
+    let program: Vec<u16> = cmd.get_program().encode_wide().collect();
+    // The program comes first and its quotes take no escapes; paths hold no quotes.
+    if program.contains(&QUOTE) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the program path holds a quote",
+        ));
+    }
+    let mut line = vec![QUOTE];
+    line.extend(program);
+    line.push(QUOTE);
+    for arg in cmd.get_args() {
+        line.push(u16::from(b' '));
+        push_arg(&mut line, arg);
+    }
+    if line.contains(&0) {
+        return Err(invalid_input("a program or argument"));
+    }
+    line.push(0);
+    Ok(line)
+}
+
+/// Adds one argument, quoted when it needs to be. Backslashes are plain
+/// characters except right before a quote, where they escape.
+fn push_arg(line: &mut Vec<u16>, arg: &OsStr) {
+    let arg: Vec<u16> = arg.encode_wide().collect();
+    let plain = !arg.is_empty()
+        && !arg
+            .iter()
+            .any(|&c| matches!(c, 0x20 | 0x09 | 0x0A | 0x0B) || c == QUOTE);
+    if plain {
+        line.extend(arg);
+        return;
+    }
+    line.push(QUOTE);
+    let mut backslashes = 0;
+    for c in arg {
+        if c == BACKSLASH {
+            backslashes += 1;
+        } else {
+            if c == QUOTE {
+                line.extend(std::iter::repeat_n(BACKSLASH, backslashes + 1));
+            }
+            backslashes = 0;
+        }
+        line.push(c);
+    }
+    line.extend(std::iter::repeat_n(BACKSLASH, backslashes));
+    line.push(QUOTE);
+}
+
+/// This process's environment with the changes made on `cmd`, as a block of
+/// `NAME=value` strings sorted by name, each ending in a NUL, then one more NUL.
+fn environment_block(cmd: &Command) -> io::Result<Vec<u16>> {
+    let mut vars: BTreeMap<Vec<u16>, (OsString, OsString)> = std::env::vars_os()
+        .map(|(name, value)| (env_key(&name), (name, value)))
+        .collect();
+    for (name, value) in cmd.get_envs() {
+        match value {
+            Some(value) => vars.insert(env_key(name), (name.to_owned(), value.to_owned())),
+            None => vars.remove(&env_key(name)),
+        };
+    }
+    let mut block = Vec::new();
+    for (name, value) in vars.values() {
+        let start = block.len();
+        block.extend(name.encode_wide());
+        block.push(u16::from(b'='));
+        block.extend(value.encode_wide());
+        if block[start..].contains(&0) {
+            return Err(invalid_input("an environment variable"));
+        }
+        block.push(0);
+    }
+    if block.is_empty() {
+        block.push(0);
+    }
+    block.push(0);
+    Ok(block)
+}
+
+/// Windows compares names of environment variables without case.
+fn env_key(name: &OsStr) -> Vec<u16> {
+    let mut key = Vec::new();
+    for unit in char::decode_utf16(name.encode_wide()) {
+        match unit {
+            Ok(c) => {
+                // Only one-to-one case mappings, as Windows uses.
+                let mut upper = c.to_uppercase();
+                let c = match (upper.next(), upper.next()) {
+                    (Some(u), None) => u,
+                    _ => c,
+                };
+                key.extend_from_slice(c.encode_utf16(&mut [0; 2]));
+            }
+            Err(e) => key.push(e.unpaired_surrogate()),
+        }
+    }
+    key
 }
 
 /// Lets the programs started from here be stopped with Ctrl+C. A process
@@ -435,4 +698,72 @@ pub fn process_start(pid: u32) -> Option<u64> {
         return None;
     }
     Some((u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn line_of(args: &[&str]) -> String {
+        let mut cmd = Command::new(r"C:\Program Files\panallel-core.exe");
+        cmd.args(args);
+        let line = command_line(&cmd).unwrap();
+        assert_eq!(line.last(), Some(&0));
+        String::from_utf16(&line[..line.len() - 1]).unwrap()
+    }
+
+    #[test]
+    fn command_lines_keep_arguments_apart() {
+        let program = r#""C:\Program Files\panallel-core.exe""#;
+        assert_eq!(line_of(&["server", "run"]), format!("{program} server run"));
+        assert_eq!(line_of(&[""]), format!(r#"{program} """#));
+        assert_eq!(
+            line_of(&["a b", r"C:\dir\", r"C:\my dir\", r"a\\b"]),
+            format!(r#"{program} "a b" C:\dir\ "C:\my dir\\" a\\b"#)
+        );
+        assert_eq!(
+            line_of(&[r#"say "hi""#, r#"a\"b"#, "tab\there"]),
+            format!(r#"{program} "say \"hi\"" "a\\\"b" "tab	here""#)
+        );
+    }
+
+    #[test]
+    fn nul_characters_are_refused() {
+        let mut cmd = Command::new("panallel-core.exe");
+        cmd.arg("a\0b");
+        assert_eq!(
+            command_line(&cmd).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        let mut cmd = Command::new("panallel-core.exe");
+        cmd.env("PANALLEL_CORE_TEST", "a\0b");
+        assert_eq!(
+            environment_block(&cmd).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+    }
+
+    #[test]
+    fn the_environment_takes_changes_whatever_the_case() {
+        let mut cmd = Command::new("panallel-core.exe");
+        cmd.env("pAtH", "changed")
+            .env("Panallel_Core_Test_Var", "1")
+            .env_remove("panallel_core_test_var")
+            .env("PANALLEL_CORE_TEST_SET", "2");
+        let block = environment_block(&cmd).unwrap();
+        assert!(block.ends_with(&[0, 0]));
+        let text = String::from_utf16_lossy(&block[..block.len() - 2]);
+        let entries: Vec<&str> = text.split('\0').collect();
+        // A name may start with `=`, as in `=C:=C:\folder`.
+        let name = |entry: &str| entry[..1 + entry[1..].find('=').unwrap()].to_uppercase();
+        let paths: Vec<&&str> = entries.iter().filter(|e| name(e) == "PATH").collect();
+        assert_eq!(paths, [&"pAtH=changed"]);
+        assert!(!entries.iter().any(|e| name(e) == "PANALLEL_CORE_TEST_VAR"));
+        assert!(entries.contains(&"PANALLEL_CORE_TEST_SET=2"));
+        let keys: Vec<Vec<u16>> = entries
+            .iter()
+            .map(|e| env_key(OsStr::new(&name(e))))
+            .collect();
+        assert!(keys.is_sorted(), "{entries:?}");
+    }
 }
