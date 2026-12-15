@@ -479,6 +479,7 @@ impl Core {
             id: Some(saved.id),
             token: None,
             argv: platform::default_shell(None),
+            login: true,
             cwd: existing_dir(&saved.cwd),
             env: None,
             cols: saved.cols,
@@ -746,6 +747,7 @@ impl Core {
             id: None,
             token: None,
             argv: argv.unwrap_or_else(|| platform::default_shell(params.env.as_ref())),
+            login: shell,
             cwd: params.cwd,
             env: params.env,
             cols: params.cols.unwrap_or(DEFAULT_COLS).clamp(2, 1000),
@@ -927,10 +929,13 @@ impl Core {
                     },
                 ),
             };
+            // Only the user's shell runs as a login shell, never a recorded command.
+            let login = meta.shell && meta.record.is_none();
             let spec = SpawnSpec {
                 id: Some(id),
                 token: None,
                 argv,
+                login,
                 cwd,
                 env: None,
                 cols: held.cols,

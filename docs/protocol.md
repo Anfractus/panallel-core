@@ -34,6 +34,29 @@ closes, so keep its standard input open while waiting for answers. With
 `--no-start` it exits with code 3 instead of starting a server that is not
 running.
 
+### On other machines
+
+`panallel-core connect --on <machine>` connects to the server on another
+machine the same way, through SSH: the API, attaching and events work exactly
+as they do here, and the terminals run on that machine. Exit codes pass
+through, so 3 still means the server there is not running. `panallel-core
+machine ls --json` lists the machines:
+
+```json
+[{"name": "vps", "destination": "me@vps.example.com", "system": {"os": "linux", "arch": "x86_64"}, "program": ".local/share/panallel-core/programs/1f3a9c0b7e42/panallel-core", "version": "0.1.0"}]
+```
+
+panallel-core runs the system's `ssh` program, so the user's SSH
+configuration, keys, agent and known hosts apply. It never turns off host key
+checks, and it never lets SSH ask anything while connecting for an app: the
+machine must accept the user's key. `PANALLEL_CORE_SSH` names another `ssh`
+program, and `PANALLEL_CORE_SSH_CONFIG` an SSH configuration file to use
+instead of the user's own.
+
+`panallel-core machine add` installs panallel-core on the machine, in
+`~/.local/share/panallel-core/programs/`, and its state folder there is the
+usual one. Machines run Linux or macOS, on x86_64 or arm64.
+
 ## Messages
 
 Each message is one line of JSON-RPC 2.0, ended by `\n`. Requests without an
@@ -250,6 +273,9 @@ On Windows only program files (`.exe`, `.com`) run again: a batch file would
 have its arguments read by the command interpreter.
 
 ## Programs in a terminal
+
+The user's shell runs as a login shell on macOS and Linux, as it does when the
+user logs in or connects over SSH, so it reads the same profile.
 
 Every program started in a terminal gets these environment variables:
 

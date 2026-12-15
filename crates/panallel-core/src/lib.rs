@@ -14,6 +14,7 @@ pub mod holder;
 pub mod ipc;
 pub mod launch;
 pub mod logging;
+pub mod machines;
 pub mod paths;
 pub mod platform;
 pub mod protocol;

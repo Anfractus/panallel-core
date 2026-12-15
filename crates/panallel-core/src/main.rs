@@ -2,7 +2,8 @@
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, IsTerminal, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -10,6 +11,7 @@ use clap::{Parser, Subcommand};
 use panallel_core::client::{self, Client, NotRunning};
 use panallel_core::frame;
 use panallel_core::ipc::BoxStream;
+use panallel_core::machines::{self, Machine, Os, Session, System};
 use panallel_core::paths::Paths;
 use panallel_core::platform::{self, InputReader, RESET_MODES, RawTerminal};
 use panallel_core::protocol::{
@@ -29,6 +31,9 @@ use tokio::sync::mpsc;
     propagate_version = true
 )]
 struct Cli {
+    /// Run the command on another machine (see `panallel-core machine`)
+    #[arg(long, global = true, value_name = "MACHINE")]
+    on: Option<String>,
     #[command(subcommand)]
     command: Command,
 }
@@ -99,10 +104,16 @@ enum Command {
         #[command(subcommand)]
         action: ServerAction,
     },
+    /// Your other machines, reached over SSH
+    Machine {
+        #[command(subcommand)]
+        action: MachineAction,
+    },
     /// Connect standard input and output to the server, for apps
     ///
     /// Starts the server if needed and checks it, then passes bytes unchanged in
-    /// both directions. Exits when either side closes.
+    /// both directions. Exits when either side closes. With --on, the server on
+    /// that machine, through SSH.
     Connect {
         /// Exit with code 3 instead of starting the server when it is not running
         #[arg(long)]
@@ -114,6 +125,46 @@ enum Command {
     Holder,
     #[command(hide = true, name = "__test-program")]
     TestProgram,
+    /// A command passed on from another machine, as hex-encoded arguments.
+    #[command(hide = true, name = "__remote")]
+    Remote { args: String },
+}
+
+#[derive(Subcommand)]
+enum MachineAction {
+    /// Add a machine you reach over SSH, and install panallel-core on it
+    Add {
+        /// What ssh connects to: host, user@host, or a host from your SSH configuration
+        destination: String,
+        /// The name to use with --on (default: from the host's name)
+        #[arg(long)]
+        name: Option<String>,
+        /// The SSH port, when it is not the usual one or set in your SSH configuration
+        #[arg(long)]
+        port: Option<u16>,
+        /// The panallel-core program to install there, when the machine runs
+        /// another system than this one
+        #[arg(long, value_name = "FILE")]
+        program: Option<PathBuf>,
+        /// panallel-core's folder there, for its program and state
+        #[arg(long, hide = true, value_name = "FOLDER")]
+        folder: Option<String>,
+    },
+    /// List your machines
+    Ls {
+        /// Print JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Install this version of panallel-core on a machine again
+    Update {
+        name: String,
+        /// The panallel-core program to install there
+        #[arg(long, value_name = "FILE")]
+        program: Option<PathBuf>,
+    },
+    /// Forget a machine; its terminals keep running there
+    Rm { name: String },
 }
 
 #[derive(Subcommand)]
@@ -150,7 +201,12 @@ fn main() {
 
 fn run(cli: Cli) -> Result<i32> {
     let paths = Paths::resolve()?;
+    if let Some(machine) = &cli.on {
+        return forward(&paths, machine, &cli.command);
+    }
     match cli.command {
+        Command::Machine { action } => machine_command(&paths, action),
+        Command::Remote { args } => run_remote(&args),
         Command::Holder => panallel_core::holder::run(&paths).map(|()| 0),
         Command::Server {
             action: ServerAction::Run,
@@ -313,9 +369,381 @@ async fn client_command(paths: &Paths, command: Command) -> Result<i32> {
             })
         }
         Command::Server { action } => server_command(paths, action).await,
-        Command::Schema | Command::Holder | Command::TestProgram | Command::Connect { .. } => {
+        Command::Schema
+        | Command::Holder
+        | Command::TestProgram
+        | Command::Connect { .. }
+        | Command::Machine { .. }
+        | Command::Remote { .. } => {
             unreachable!()
         }
+    }
+}
+
+/// Runs the command on another machine: the same command line, passed to
+/// panallel-core there through SSH. Its output and exit code come back as they are.
+fn forward(paths: &Paths, name: &str, command: &Command) -> Result<i32> {
+    let session = match command {
+        Command::Connect { .. } => Session::Background,
+        Command::Run { bg: false, .. } | Command::Attach { .. }
+            if std::io::stdin().is_terminal() =>
+        {
+            Session::Terminal
+        }
+        Command::Machine { .. }
+        | Command::Schema
+        | Command::Holder
+        | Command::TestProgram
+        | Command::Remote { .. }
+        | Command::Server {
+            action: ServerAction::Run,
+        } => bail!("--on works with run, ls, attach, read, kill, resume, wait, server and connect"),
+        _ => Session::Command,
+    };
+    let machine = machines::find(paths, name)?;
+    let args = args_without_on()?;
+    let status = machines::ssh(
+        &machine.destination,
+        machine.port,
+        session,
+        &machine.command(&args),
+    )?
+    .status()
+    .context("cannot run ssh")?;
+    Ok(status.code().unwrap_or(1))
+}
+
+/// This program's arguments without `--on <machine>`, which is only read before `--`.
+fn args_without_on() -> Result<Vec<String>> {
+    let mut args = std::env::args_os().skip(1).map(|arg| {
+        arg.into_string()
+            .map_err(|_| anyhow::anyhow!("arguments passed to another machine must be text"))
+    });
+    let mut out = Vec::new();
+    while let Some(arg) = args.next() {
+        let arg = arg?;
+        if arg == "--" {
+            out.push(arg);
+            for rest in args {
+                out.push(rest?);
+            }
+            break;
+        }
+        if arg == "--on" {
+            args.next();
+        } else if !arg.starts_with("--on=") {
+            out.push(arg);
+        }
+    }
+    Ok(out)
+}
+
+/// Runs a command passed on from another machine.
+fn run_remote(encoded: &str) -> Result<i32> {
+    let args = machines::decode_args(encoded)?;
+    let cli = match Cli::try_parse_from(std::iter::once("panallel-core".to_owned()).chain(args)) {
+        Ok(cli) => cli,
+        Err(e) => {
+            let _ = e.print();
+            return Ok(e.exit_code());
+        }
+    };
+    if cli.on.is_some()
+        || matches!(
+            cli.command,
+            Command::Remote { .. } | Command::Machine { .. }
+        )
+    {
+        bail!("this command cannot be passed on to another machine");
+    }
+    run(cli)
+}
+
+fn machine_command(paths: &Paths, action: MachineAction) -> Result<i32> {
+    match action {
+        MachineAction::Add {
+            destination,
+            name,
+            port,
+            program,
+            folder,
+        } => {
+            machines::check_destination(&destination)?;
+            let name = match name {
+                Some(name) => {
+                    machines::check_name(&name)?;
+                    name
+                }
+                None => machines::name_from(&destination)
+                    .with_context(|| format!("choose a name for {destination} with --name"))?,
+            };
+            if let Some(folder) = &folder {
+                machines::check_folder(folder)?;
+            }
+            let mut list = machines::load(paths)?;
+            if list.iter().any(|m| m.name == name) {
+                bail!(
+                    "{name} is already added; `panallel-core machine update {name}` installs panallel-core there again"
+                );
+            }
+            let system = reach(&destination, port)?;
+            let mut machine = Machine {
+                name,
+                destination,
+                port,
+                folder,
+                system,
+                program: String::new(),
+                version: String::new(),
+            };
+            install(&mut machine, program.as_deref())?;
+            note_logout(&machine);
+            list.push(machine.clone());
+            machines::save(paths, &list)?;
+            println!(
+                "Added {} ({}, panallel-core {}).",
+                machine.name, machine.system, machine.version
+            );
+            println!(
+                "`panallel-core run --on {}` opens a terminal there.",
+                machine.name
+            );
+            Ok(0)
+        }
+        MachineAction::Ls { json } => {
+            let list = machines::load(paths)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&list)?);
+            } else if list.is_empty() {
+                println!("No machines yet. `panallel-core machine add user@host` adds one.");
+            } else {
+                let rows: Vec<[String; 4]> = list
+                    .iter()
+                    .map(|m| {
+                        let port = m.port.map(|p| format!(" (port {p})")).unwrap_or_default();
+                        [
+                            m.name.clone(),
+                            format!("{}{port}", m.destination),
+                            m.system.to_string(),
+                            m.version.clone(),
+                        ]
+                    })
+                    .collect();
+                print_columns(&["NAME", "DESTINATION", "SYSTEM", "VERSION"], &rows);
+            }
+            Ok(0)
+        }
+        MachineAction::Update { name, program } => {
+            let mut list = machines::load(paths)?;
+            let machine = list
+                .iter_mut()
+                .find(|m| m.name == name)
+                .with_context(|| format!("no machine is named {name}"))?;
+            machine.system = reach(&machine.destination, machine.port)?;
+            install(machine, program.as_deref())?;
+            note_logout(machine);
+            let version = machine.version.clone();
+            machines::save(paths, &list)?;
+            println!(
+                "panallel-core {version} is installed on {name}. Terminals already running there keep the version that started them until `panallel-core server stop --on {name}`."
+            );
+            Ok(0)
+        }
+        MachineAction::Rm { name } => {
+            let mut list = machines::load(paths)?;
+            let before = list.len();
+            list.retain(|m| m.name != name);
+            if list.len() == before {
+                bail!("no machine is named {name}");
+            }
+            machines::save(paths, &list)?;
+            println!("Forgot {name}. Its terminals keep running there.");
+            Ok(0)
+        }
+    }
+}
+
+/// Connects to a machine and finds out what it runs. The first time, SSH may
+/// ask to trust the machine or for a password; afterwards it must connect
+/// without asking, as apps connect in the background where nobody can answer.
+fn reach(destination: &str, port: Option<u16>) -> Result<System> {
+    let probe = |session| -> Result<std::process::Output> {
+        machines::ssh(destination, port, session, "uname -sm")?
+            .stdin(Stdio::null())
+            .output()
+            .context("cannot run ssh")
+    };
+    let mut out = probe(Session::Background)?;
+    if out.status.code() == Some(255) && std::io::stdin().is_terminal() {
+        eprintln!("Connecting to {destination}...");
+        let first = machines::ssh(destination, port, Session::FirstContact, "exit 0")?
+            .status()
+            .context("cannot run ssh")?;
+        if !first.success() {
+            bail!("cannot connect to {destination}");
+        }
+        out = probe(Session::Background)?;
+        if out.status.code() == Some(255) {
+            bail!(
+                "SSH asks for a password to reach {destination}, and panallel-core connects in the background, where nobody can answer. Set up an SSH key for it (for example with `ssh-copy-id {destination}`) and try again."
+            );
+        }
+    }
+    let why = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+    match out.status.code() {
+        Some(0) => {}
+        Some(255) if why.is_empty() => bail!("cannot connect to {destination}"),
+        Some(255) => bail!("cannot connect to {destination}: {why}"),
+        _ => bail!("{destination} answered, but not as Linux or macOS do"),
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    System::from_uname(&text).with_context(|| {
+        format!(
+            "{destination} runs {}; panallel-core runs on Linux and macOS, on x86_64 and arm64",
+            text.trim()
+        )
+    })
+}
+
+/// Installs panallel-core on the machine unless the same program is there already.
+fn install(machine: &mut Machine, program: Option<&Path>) -> Result<()> {
+    let file = match program {
+        Some(file) => file.to_owned(),
+        None if System::this() == Some(machine.system) => {
+            std::env::current_exe().context("cannot find this program")?
+        }
+        None => bail!(
+            "{} runs {}, and this is panallel-core for {} {}. Give panallel-core for {} with --program FILE.",
+            machine.name,
+            machine.system,
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            machine.system
+        ),
+    };
+    let content = machines::read_program(&file, machine.system)?;
+    let path = machine.program_for(&content);
+    let version = match remote_version(machine, &path)? {
+        Some(version) => version,
+        None => {
+            eprintln!(
+                "Installing panallel-core on {} ({} MB)...",
+                machine.name,
+                content.len().div_ceil(1_000_000)
+            );
+            upload(machine, &path, &content)?;
+            remote_version(machine, &path)?.with_context(|| {
+                format!(
+                    "panallel-core was installed on {} but does not start there",
+                    machine.name
+                )
+            })?
+        }
+    };
+    machine.program = path;
+    machine.version = version;
+    Ok(())
+}
+
+/// The version of the program at `program` on the machine, or `None` when it is not there.
+fn remote_version(machine: &Machine, program: &str) -> Result<Option<String>> {
+    let out = machines::ssh(
+        &machine.destination,
+        machine.port,
+        Session::Background,
+        &machines::version_command(program),
+    )?
+    .stdin(Stdio::null())
+    .output()
+    .context("cannot run ssh")?;
+    if out.status.code() == Some(255) {
+        bail!("lost the connection to {}", machine.name);
+    }
+    if !out.status.success() {
+        return Ok(None);
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let lines: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    match lines.as_slice() {
+        [line] => Ok(machines::read_version(line)),
+        // Anything printed before panallel-core answers would garble what apps read.
+        [.., last] if machines::read_version(last).is_some() => bail!(
+            "your shell on {} prints text when it starts; remove that output (for example from ~/.bashrc), or apps cannot talk to panallel-core there",
+            machine.name
+        ),
+        _ => Ok(None),
+    }
+}
+
+fn upload(machine: &Machine, program: &str, content: &[u8]) -> Result<()> {
+    let mut child = machines::ssh(
+        &machine.destination,
+        machine.port,
+        Session::Background,
+        &machines::install_command(program),
+    )?
+    .stdin(Stdio::piped())
+    .stdout(Stdio::null())
+    .stderr(Stdio::piped())
+    .spawn()
+    .context("cannot run ssh")?;
+    let mut stdin = child.stdin.take().context("cannot write to ssh")?;
+    let written = stdin.write_all(content);
+    drop(stdin);
+    let out = child.wait_with_output().context("cannot run ssh")?;
+    if written.is_err() || !out.status.success() {
+        let why = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+        bail!("cannot install panallel-core on {}: {why}", machine.name);
+    }
+    Ok(())
+}
+
+/// Tells when the machine ends the user's programs at logout, terminals included.
+fn note_logout(machine: &Machine) {
+    if machine.system.os != Os::Linux {
+        return;
+    }
+    let Ok(mut ssh) = machines::ssh(
+        &machine.destination,
+        machine.port,
+        Session::Background,
+        machines::LINGER_COMMAND,
+    ) else {
+        return;
+    };
+    if let Ok(out) = ssh.stdin(Stdio::null()).output()
+        && machines::ends_programs_at_logout(&String::from_utf8_lossy(&out.stdout))
+    {
+        eprintln!(
+            "Note: {} ends your programs when you log out, terminals included. Run `loginctl enable-linger` there once to keep them running.",
+            machine.name
+        );
+    }
+}
+
+/// Prints rows under a header, in columns as wide as their widest cell.
+fn print_columns(header: &[&str], rows: &[[String; 4]]) {
+    let mut widths: Vec<usize> = header.iter().map(|h| h.chars().count()).collect();
+    for row in rows {
+        for (i, cell) in row.iter().enumerate() {
+            widths[i] = widths[i].max(cell.chars().count());
+        }
+    }
+    let line = |cells: Vec<&str>| {
+        let text: Vec<String> = cells
+            .iter()
+            .zip(&widths)
+            .map(|(cell, width)| format!("{cell:<width$}"))
+            .collect();
+        println!("{}", text.join("  ").trim_end());
+    };
+    line(header.to_vec());
+    for row in rows {
+        line(row.iter().map(String::as_str).collect());
     }
 }
 

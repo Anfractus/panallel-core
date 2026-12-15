@@ -8,7 +8,7 @@ It draws nothing on its own. Panallel and any other client connect to it through
 
 panallel-core is built by [Anfractus](https://github.com/Anfractus).
 
-> **Status:** early preview. Persistent local terminals, status reports and terminals that come back after a reboot work today on Windows, macOS and Linux; remote machines and files are next. There are no prebuilt releases yet. Star or watch the repository to follow along.
+> **Status:** early preview. Persistent terminals, status reports, terminals that come back after a reboot and terminals on your own servers over SSH work today on Windows, macOS and Linux; files are next. There are no prebuilt releases yet. Star or watch the repository to follow along.
 
 ## Highlights
 
@@ -51,12 +51,27 @@ start again on their own. Other programs wait until you choose: `resume <id>`
 runs the program again, and `resume <id> --shell` opens your shell there
 instead. Nothing a program asked for runs without you.
 
-Coming next:
+## Your own servers
+
+Run terminals on your own server or VPS, so your builds and agents keep working
+while your laptop is closed:
 
 ```sh
-panallel-core machine add user@host --name my-vps   # add your own server over SSH
-panallel-core run --on my-vps --bg -- npm test       # run it there, keep it running
+panallel-core machine add me@my-vps.example.com --name vps   # once: installs panallel-core there
+panallel-core run --on vps                                   # your shell there, right here
+panallel-core run --on vps --bg -- npm test                  # keep it running there
+panallel-core ls --on vps                                    # every command takes --on
 ```
+
+panallel-core uses your system's `ssh`, so your SSH configuration, keys and
+known hosts work as they are. Apps connect in the background, so the server
+needs to accept your SSH key without asking for a password; `machine add` checks
+this and tells you what to do. Servers can run Linux or macOS, on x86_64 or
+arm64.
+
+When the server runs a different system than your computer (from Windows, for
+example), give `machine add` the panallel-core program built for it with
+`--program FILE`, until releases ship one for every system.
 
 ## For developers
 

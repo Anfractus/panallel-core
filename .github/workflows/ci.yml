@@ -29,4 +29,42 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all -- --check
       - run: cargo clippy --all-targets -- -D warnings
+      # The machine tests reach this computer over SSH, as they would another machine.
+      - name: Start an SSH server for the machine tests
+        if: runner.os != 'Windows'
+        run: |
+          d="$RUNNER_TEMP/sshd"
+          mkdir -p "$d" && chmod 700 "$d"
+          ssh-keygen -q -t ed25519 -N '' -f "$d/host_key"
+          ssh-keygen -q -t ed25519 -N '' -f "$d/user_key"
+          cp "$d/user_key.pub" "$d/authorized_keys" && chmod 600 "$d/authorized_keys"
+          cat > "$d/sshd_config" <<EOF
+          Port 2222
+          ListenAddress 127.0.0.1
+          HostKey $d/host_key
+          AuthorizedKeysFile $d/authorized_keys
+          PidFile $d/sshd.pid
+          PasswordAuthentication no
+          KbdInteractiveAuthentication no
+          UsePAM no
+          StrictModes no
+          EOF
+          sshd=/usr/sbin/sshd
+          if [ ! -x "$sshd" ]; then sudo apt-get install -y openssh-server; fi
+          "$sshd" -f "$d/sshd_config" -E "$d/sshd.log"
+          cat > "$d/ssh_config" <<EOF
+          Host panallel-test
+            HostName 127.0.0.1
+            Port 2222
+            User $(id -un)
+            IdentityFile $d/user_key
+            IdentitiesOnly yes
+            UserKnownHostsFile $d/known_hosts
+            StrictHostKeyChecking accept-new
+          EOF
+          ssh -F "$d/ssh_config" -o BatchMode=yes panallel-test uname -sm || { cat "$d/sshd.log"; exit 1; }
+          echo "PANALLEL_CORE_SSH_TEST=$d/ssh_config" >> "$GITHUB_ENV"
       - run: cargo test
+      - name: Show the SSH server's log
+        if: failure() && runner.os != 'Windows'
+        run: cat "$RUNNER_TEMP/sshd/sshd.log" || true

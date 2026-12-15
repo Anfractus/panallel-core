@@ -83,6 +83,10 @@ pub struct SpawnSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token: Option<Token>,
     pub argv: Vec<String>,
+    /// `argv` is the user's shell: on Unix it runs as a login shell, as it
+    /// does when the user logs in or connects over SSH. Older holders run it plainly.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub login: bool,
     pub cwd: Option<String>,
     pub env: Option<BTreeMap<String, String>>,
     pub cols: u16,
@@ -483,13 +487,16 @@ impl Holder {
         let pair = native_pty_system()
             .openpty(pty_size(cols, rows))
             .context("cannot open a pseudo-terminal")?;
-        let mut cmd = CommandBuilder::new(program);
-        cmd.args(&spec.argv[1..]);
+        let mut cmd = shell_or_program(&spec);
         if let Some(env) = &spec.env {
             cmd.env_clear();
             for (key, value) in env {
                 cmd.env(key, value);
             }
+        }
+        if cfg!(unix) && spec.login && spec.argv.len() == 1 {
+            // The login shell runs whatever SHELL names.
+            cmd.env("SHELL", program);
         }
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");
@@ -659,6 +666,17 @@ fn close_pty(term: &mut Held) {
     if master.is_some() || input.is_some() {
         std::thread::spawn(move || drop((master, input)));
     }
+}
+
+/// The command for a terminal: on Unix the user's shell runs as a login shell
+/// (its name starts with `-`), which only this form of the builder can do.
+fn shell_or_program(spec: &SpawnSpec) -> CommandBuilder {
+    if cfg!(unix) && spec.login && spec.argv.len() == 1 {
+        return CommandBuilder::new_default_prog();
+    }
+    let mut cmd = CommandBuilder::new(&spec.argv[0]);
+    cmd.args(&spec.argv[1..]);
+    cmd
 }
 
 fn read_output(id: u32, mut reader: Box<dyn Read + Send>, events: mpsc::UnboundedSender<Event>) {
