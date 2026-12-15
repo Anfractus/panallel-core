@@ -76,6 +76,27 @@ pub enum Change {
 /// Tells the server that something changed.
 pub type Notify = Box<dyn Fn(Change) + Send>;
 
+/// Passes a resume report (the text after `7577;`) to the server, which checks it.
+pub type OnResume = Box<dyn Fn(Vec<u8>) + Send>;
+
+/// How the screen reaches the program and the server.
+pub struct Hooks {
+    pub respond: Respond,
+    pub notify: Notify,
+    pub resume: OnResume,
+}
+
+impl Hooks {
+    /// Hooks that go nowhere, for a terminal with no program.
+    pub fn none() -> Self {
+        Self {
+            respond: Box::new(|_| {}),
+            notify: Box::new(|_| {}),
+            resume: Box::new(|_| {}),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Screen {
     cmds: std::sync::mpsc::Sender<Cmd>,
@@ -91,8 +112,7 @@ impl Screen {
         rows: u16,
         history: Vec<u8>,
         exit: Option<Option<i32>>,
-        respond: Respond,
-        notify: Notify,
+        hooks: Hooks,
     ) -> Result<Self> {
         let (cmds, rx) = std::sync::mpsc::channel();
         let live = Arc::new(Mutex::new(Live::default()));
@@ -117,8 +137,9 @@ impl Screen {
                 let mut thread = ScreenThread {
                     term,
                     live: thread_live,
-                    respond,
-                    notify,
+                    respond: hooks.respond,
+                    notify: hooks.notify,
+                    resume: hooks.resume,
                     subscribers: Vec::new(),
                     filter: QueryFilter::default(),
                     book: StatusBook::default(),
@@ -217,6 +238,7 @@ struct ScreenThread {
     live: Arc<Mutex<Live>>,
     respond: Respond,
     notify: Notify,
+    resume: OnResume,
     subscribers: Vec<mpsc::Sender<AttachMsg>>,
     filter: QueryFilter,
     book: StatusBook,
@@ -317,6 +339,13 @@ impl ScreenThread {
                 Signal::StatusQuery => {
                     if live && self.exit.is_none() {
                         (self.respond)(STATUS_SUPPORTED.to_vec());
+                    }
+                    false
+                }
+                // Kept output is old: its reports were handled when they came.
+                Signal::Resume(body) => {
+                    if live && self.exit.is_none() {
+                        (self.resume)(body);
                     }
                     false
                 }
@@ -431,8 +460,13 @@ mod tests {
         let notify: Notify = Box::new(move |c| {
             let _ = changes_tx.send(c);
         });
+        let hooks = Hooks {
+            respond,
+            notify,
+            resume: Box::new(|_| {}),
+        };
         (
-            Screen::spawn(1, cols, rows, history.to_vec(), exit, respond, notify).unwrap(),
+            Screen::spawn(1, cols, rows, history.to_vec(), exit, hooks).unwrap(),
             rx,
             changes,
         )
@@ -483,6 +517,23 @@ mod tests {
         assert!(states(&s).is_empty());
         assert_eq!(changes.try_recv(), Ok(Change::Live));
         assert_eq!(changes.try_recv(), Ok(Change::Exited));
+    }
+
+    #[tokio::test]
+    async fn resume_reports_reach_the_server_once() {
+        let (tx, reports) = std::sync::mpsc::channel();
+        let hooks = Hooks {
+            resume: Box::new(move |body| {
+                let _ = tx.send(body);
+            }),
+            ..Hooks::none()
+        };
+        // A report in the kept output was handled when it came.
+        let s = Screen::spawn(1, 20, 3, b"\x1b]7577;old\x07".to_vec(), None, hooks).unwrap();
+        s.feed(b"\x1b]7577;new\x1b\\".to_vec());
+        s.read(None, ReadFormat::Text).await.unwrap();
+        assert_eq!(reports.try_recv().unwrap(), b"new");
+        assert!(reports.try_recv().is_err());
     }
 
     #[tokio::test]

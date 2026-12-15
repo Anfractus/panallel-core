@@ -23,6 +23,7 @@ use tracing::{info, warn};
 use crate::frame;
 use crate::ipc::{self, BoxStream};
 use crate::paths::Paths;
+use crate::resume::{TOKEN_ENV, Token};
 
 /// The server–holder protocol generation.
 pub const HOLDER_PROTOCOL: u32 = 1;
@@ -75,6 +76,12 @@ pub enum ToHolder {
 /// What to start. No `Debug`: it carries environment values, which are never logged.
 #[derive(Serialize, Deserialize)]
 pub struct SpawnSpec {
+    /// The id to give the terminal, when free. Older holders choose their own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<u32>,
+    /// The terminal's resume token, put in its first program's environment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token: Option<Token>,
     pub argv: Vec<String>,
     pub cwd: Option<String>,
     pub env: Option<BTreeMap<String, String>>,
@@ -122,6 +129,10 @@ pub struct HeldTerminal {
     pub created_at: u64,
     pub exited: bool,
     pub exit_code: Option<i32>,
+    /// The resume token its first program got, so a restarted server can
+    /// check that program's reports. Never shown to clients.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token: Option<Token>,
 }
 
 /// Runs the holder until it is told to stop or has nothing left to hold.
@@ -464,7 +475,10 @@ impl Holder {
         let Some(program) = spec.argv.first() else {
             bail!("no program given");
         };
-        let id = self.next_id;
+        let id = spec
+            .id
+            .filter(|id| *id > 0 && !self.terms.contains_key(id))
+            .unwrap_or(self.next_id);
         let (cols, rows) = (spec.cols.max(1), spec.rows.max(1));
         let pair = native_pty_system()
             .openpty(pty_size(cols, rows))
@@ -481,6 +495,11 @@ impl Holder {
         cmd.env("COLORTERM", "truecolor");
         cmd.env("PANALLEL_CORE_TERMINAL_ID", id.to_string());
         cmd.env(crate::paths::HOME_ENV, &self.home);
+        // A token from our own environment belongs to another terminal.
+        cmd.env_remove(TOKEN_ENV);
+        if let Some(token) = &spec.token {
+            cmd.env(TOKEN_ENV, token.as_str());
+        }
         let cwd = spec
             .cwd
             .clone()
@@ -494,7 +513,7 @@ impl Holder {
             .with_context(|| format!("cannot start {program}"))?;
         // The program has its own handle now; ours would keep the output open.
         drop(pair.slave);
-        self.next_id += 1;
+        self.next_id = self.next_id.max(id + 1);
 
         let reader = pair.master.try_clone_reader()?;
         let mut writer = pair.master.take_writer()?;
@@ -541,6 +560,7 @@ impl Holder {
             created_at: now_millis(),
             exited: false,
             exit_code: None,
+            token: spec.token,
         };
         info!(id, pid, cols, rows, "terminal started");
         self.terms.insert(

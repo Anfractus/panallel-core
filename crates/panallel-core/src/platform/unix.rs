@@ -124,3 +124,60 @@ pub fn write_output(data: &[u8]) -> io::Result<()> {
     out.write_all(data)?;
     out.flush()
 }
+
+/// Who this process runs as, to keep records to the user who made them.
+pub fn user_id() -> String {
+    // SAFETY: plain getter.
+    format!("uid:{}", unsafe { libc::geteuid() })
+}
+
+/// Whether this process runs as root.
+pub fn is_elevated() -> bool {
+    // SAFETY: plain getter.
+    unsafe { libc::geteuid() == 0 }
+}
+
+/// When the process `pid` started, in a unit of the system's choosing, or
+/// `None` when no such process runs (an ended process not yet collected by
+/// its parent counts as ended). Telling start times apart detects a pid used
+/// again by a later process.
+pub fn process_start(pid: u32) -> Option<u64> {
+    let pid = libc::pid_t::try_from(pid).ok().filter(|p| *p > 0)?;
+    process_start_of(pid)
+}
+
+#[cfg(target_os = "linux")]
+fn process_start_of(pid: libc::pid_t) -> Option<u64> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // The name may hold spaces and parentheses; the fields follow the last `)`.
+    let fields: Vec<&str> = stat
+        .get(stat.rfind(')')? + 1..)?
+        .split_whitespace()
+        .collect();
+    // Field 3 is the state, field 22 the start time.
+    if matches!(fields.first(), Some(&"Z") | Some(&"X") | None) {
+        return None;
+    }
+    fields.get(19)?.parse().ok()
+}
+
+#[cfg(target_os = "macos")]
+fn process_start_of(pid: libc::pid_t) -> Option<u64> {
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    // SAFETY: `info` is a valid buffer of `size` bytes.
+    let got =
+        unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, (&raw mut info).cast(), size) };
+    if got != size || info.pbi_status == libc::SZOMB {
+        return None;
+    }
+    Some(info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn process_start_of(pid: libc::pid_t) -> Option<u64> {
+    // SAFETY: signal 0 only checks that the process exists.
+    let alive = unsafe { libc::kill(pid, 0) } == 0
+        || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
+    alive.then_some(0)
+}

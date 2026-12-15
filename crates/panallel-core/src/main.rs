@@ -14,9 +14,10 @@ use panallel_core::paths::Paths;
 use panallel_core::platform::{self, InputReader, RESET_MODES, RawTerminal};
 use panallel_core::protocol::{
     AttachParams, Empty, Event, ExitEvent, IdParams, ListParams, ListResult, ProgramState,
-    ProgramStatus, ReadFormat, ReadParams, ReadResult, StartParams, StopParams, TerminalInfo,
-    TerminalStatus, attach,
+    ProgramStatus, ReadFormat, ReadParams, ReadResult, ResumeParams, StartParams, StopParams,
+    TerminalInfo, TerminalStatus, attach,
 };
+use panallel_core::resume;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
 
@@ -72,6 +73,13 @@ enum Command {
     },
     /// End a terminal and its program
     Kill { id: String },
+    /// Run a terminal that came back after a restart: its command, or your shell
+    Resume {
+        id: String,
+        /// Start your shell in its folder instead
+        #[arg(long)]
+        shell: bool,
+    },
     /// Wait until a terminal's program ends, or reports one of the given states
     ///
     /// Exits with the program's exit code when it ends, 0 when a state is
@@ -117,6 +125,10 @@ enum ServerAction {
         /// Also end every terminal
         #[arg(long)]
         all: bool,
+        /// With --all: bring the terminals back the next time the server
+        /// starts, as after a restart of the computer
+        #[arg(long, requires = "all")]
+        keep: bool,
     },
     /// Show whether the server is running
     Status,
@@ -148,7 +160,9 @@ fn run(cli: Cli) -> Result<i32> {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()?;
-            let code = runtime.block_on(connect_stdio(&paths, !no_start));
+            // Terminals waiting to come back are reason enough to start.
+            let start = !no_start || panallel_core::restore::any(&paths);
+            let code = runtime.block_on(connect_stdio(&paths, start));
             // A read of standard input may still be waiting; don't wait for it.
             runtime.shutdown_background();
             code
@@ -241,6 +255,25 @@ async fn client_command(paths: &Paths, command: Command) -> Result<i32> {
         Command::Kill { id } => {
             let mut client = Client::connect(paths, true).await?;
             let _: Empty = client.call("terminal.kill", IdParams { id }).await?;
+            Ok(0)
+        }
+        Command::Resume { id, shell } => {
+            let mut client = Client::connect(paths, true).await?;
+            let before = get_terminal(&mut client, &id).await?;
+            let _: TerminalInfo = client
+                .call(
+                    "terminal.resume",
+                    ResumeParams {
+                        id: id.clone(),
+                        shell: shell.then_some(true),
+                    },
+                )
+                .await?;
+            match before.resume.filter(|_| !shell) {
+                Some(again) => println!("Terminal {id} runs {} again.", command_text(&again.argv)),
+                None => println!("Terminal {id} runs your shell."),
+            }
+            println!("`panallel-core attach {id}` to see it.");
             Ok(0)
         }
         Command::Wait {
@@ -446,7 +479,7 @@ async fn server_command(paths: &Paths, action: ServerAction) -> Result<i32> {
             }
             Err(e) => Err(e),
         },
-        ServerAction::Stop { all } => {
+        ServerAction::Stop { all, keep } => {
             // A holder without a server still holds terminals: start a server to end them.
             let autostart = all && client::holder_is_running(paths).await;
             let mut client = match Client::connect(paths, autostart).await {
@@ -460,15 +493,26 @@ async fn server_command(paths: &Paths, action: ServerAction) -> Result<i32> {
             let list: ListResult = client.call("terminal.list", ListParams::default()).await?;
             let running = count_running(&list);
             let _: Empty = client
-                .call("server.stop", StopParams { all: Some(all) })
+                .call(
+                    "server.stop",
+                    StopParams {
+                        all: Some(all),
+                        keep: keep.then_some(true),
+                    },
+                )
                 .await?;
             drop(client);
             wait_until(|| async { !client::is_running(paths).await }).await;
             if all {
                 wait_until(|| async { !client::holder_is_running(paths).await }).await;
                 println!(
-                    "Stopped the server and ended {running} {}.",
-                    plural(running, "terminal", "terminals")
+                    "Stopped the server and ended {running} {}{}",
+                    plural(running, "terminal", "terminals"),
+                    if keep {
+                        "; they come back the next time it starts."
+                    } else {
+                        "."
+                    }
                 );
             } else if running > 0 {
                 println!(
@@ -518,6 +562,39 @@ fn parse_labels(labels: &[String]) -> Result<BTreeMap<String, String>> {
         .collect()
 }
 
+/// A command for people to read: arguments with spaces quoted, and
+/// characters that hide or reorder text shown as escapes.
+fn command_text(argv: &[String]) -> String {
+    argv.iter()
+        .map(|arg| {
+            let shown: String = arg
+                .chars()
+                .map(|c| {
+                    if c.is_control() || is_hiding(c) {
+                        c.escape_unicode().to_string()
+                    } else {
+                        c.to_string()
+                    }
+                })
+                .collect();
+            if shown.is_empty() || shown.contains(char::is_whitespace) {
+                format!("'{shown}'")
+            } else {
+                shown
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Invisible characters and those that change the direction of text.
+fn is_hiding(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061c}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}'
+    )
+}
+
 fn print_table(terminals: &[TerminalInfo]) {
     if terminals.is_empty() {
         println!("No terminals. Start one with `panallel-core run`.");
@@ -528,6 +605,7 @@ fn print_table(terminals: &[TerminalInfo]) {
         .map(|t| {
             let main = t.program_status.iter().find(|r| r.id.is_none());
             let mut status = match (t.status, t.exit_code, main) {
+                _ if t.waiting => "waiting to run again".to_owned(),
                 (TerminalStatus::Running, _, Some(main)) => {
                     let mut short = main.clone();
                     short.msg = None;
@@ -545,7 +623,10 @@ fn print_table(terminals: &[TerminalInfo]) {
                 t.name.clone().unwrap_or_else(|| "-".to_owned()),
                 status,
                 format!("{}x{}", t.cols, t.rows),
-                t.argv.join(" "),
+                match (&t.resume, t.waiting) {
+                    (Some(again), true) => command_text(&again.argv),
+                    _ => t.argv.join(" "),
+                },
             ]
         })
         .collect();
@@ -598,9 +679,24 @@ async fn attach_session(
             },
         )
         .await;
-    if let Err(e) = attached {
+    let info = match attached {
+        Ok(info) => info,
+        Err(e) => {
+            drop(raw);
+            return Err(e);
+        }
+    };
+    if info.waiting {
         drop(raw);
-        return Err(e);
+        let what = info
+            .resume
+            .map(|again| command_text(&again.argv))
+            .unwrap_or_default();
+        eprintln!(
+            "Terminal {id} came back after a restart and waits to run {what} again.\n\
+             `panallel-core resume {id}` runs it; `panallel-core resume {id} --shell` starts your shell instead."
+        );
+        return Ok(0);
     }
     let mut alt = AltScreen::default();
     let outcome = pump(client.into_stream(), size, &mut alt).await;
@@ -801,6 +897,34 @@ fn test_program() -> Result<i32> {
         } else if let Some(name) = line.strip_prefix("env ") {
             let value = std::env::var(name).unwrap_or_default();
             writeln!(out, "env {name}={value}")?;
+        } else if let Some(args) = line.strip_prefix("resume ") {
+            // Asks to run these arguments, split at `|`, again in this folder.
+            let argv: Vec<String> = args
+                .split('|')
+                .map(|a| resume::encode_base64(a.as_bytes()))
+                .collect();
+            let cwd = std::env::current_dir()?;
+            let body = format!(
+                "pid={}:time={}:argv={}:cwd={}",
+                std::process::id(),
+                now_secs(),
+                argv.join(","),
+                resume::encode_base64(cwd.to_string_lossy().as_bytes())
+            );
+            write_report(&mut out, &body)?;
+            writeln!(out, "asked")?;
+        } else if line == "resume-clear" {
+            let body = format!("pid={}:time={}:clear=1", std::process::id(), now_secs());
+            write_report(&mut out, &body)?;
+            writeln!(out, "cleared")?;
+        } else if let Some(other) = line.strip_prefix("token-is ") {
+            // Tells about the token without showing it.
+            let answer = match std::env::var(resume::TOKEN_ENV) {
+                Err(_) => "none".to_owned(),
+                Ok(token) if token == other => "same".to_owned(),
+                Ok(token) => format!("other of {}", token.len()),
+            };
+            writeln!(out, "token {answer}")?;
         } else if let Some(code) = line.strip_prefix("exit ") {
             return Ok(code.trim().parse().unwrap_or(1));
         } else {
@@ -811,9 +935,24 @@ fn test_program() -> Result<i32> {
     Ok(0)
 }
 
+/// Writes a resume report signed with this terminal's token.
+fn write_report(out: &mut impl Write, body: &str) -> Result<()> {
+    let token = std::env::var(resume::TOKEN_ENV).unwrap_or_default();
+    let mac = resume::mac_of(body.as_bytes(), &token);
+    write!(out, "\x1b]7577;{body}:mac={mac}\x1b\\")?;
+    Ok(())
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{AltScreen, find_detach};
+    use super::{AltScreen, command_text, find_detach};
 
     #[test]
     fn alternate_screen_is_followed() {
@@ -825,6 +964,15 @@ mod tests {
         assert!(!alt.active);
         alt.see(b"\x1b[?47h\x1b[?47l\x1b[?1049h");
         assert!(alt.active);
+    }
+
+    #[test]
+    fn commands_are_shown_safely() {
+        let argv = ["vim", "my file", "", "a\u{202e}b", "tab\there"].map(String::from);
+        assert_eq!(
+            command_text(&argv),
+            "vim 'my file' '' a\\u{202e}b tab\\u{9}here"
+        );
     }
 
     #[test]

@@ -4,30 +4,38 @@
 //! connects to the holder (starting it if needed) and rebuilds each screen from
 //! the output the holder kept, so a crash or an update of the server does not
 //! end any program.
+//!
+//! It also keeps the terminals saved to disk (see [`crate::restore`]). When it
+//! starts a fresh holder, after the computer restarted, the terminals come
+//! back: shells start again on their own, anything else waits for the user.
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::sync::{broadcast, mpsc, oneshot, watch};
+use tokio::sync::{Notify as Wake, broadcast, mpsc, oneshot, watch};
 use tracing::{error, info, warn};
 
 use crate::frame;
 use crate::holder::{FromHolder, HOLDER_PROTOCOL, HeldTerminal, SpawnSpec, ToHolder, kind};
 use crate::ipc::{self, BoxStream};
 use crate::paths::Paths;
+use crate::platform;
 use crate::protocol::{
     AttachParams, Empty, Event, ExitEvent, HelloResult, IdParams, ListParams, ListResult, PROTOCOL,
-    ReadParams, Request, ResizeParams, Response, RpcError, StartParams, StopParams,
-    SubscribeParams, TerminalInfo, TerminalStatus, WriteParams, attach, error as code,
+    ReadParams, Request, ResizeParams, Response, ResumeInfo, ResumeParams, RpcError, StartParams,
+    StopParams, SubscribeParams, TerminalInfo, TerminalStatus, WriteParams, attach, error as code,
 };
-use crate::screen::{AttachMsg, Change, Notify, Respond, Screen};
+use crate::restore::{self, Record, Saved};
+use crate::resume::{self, Token, Verdict};
+use crate::screen::{AttachMsg, Change, Hooks, Notify, OnResume, Respond, Screen};
 
 const DEFAULT_COLS: u16 = 80;
 const DEFAULT_ROWS: u16 = 24;
@@ -39,6 +47,19 @@ const EVENT_BACKLOG: usize = 1024;
 /// Programs may report many times a second; changes are passed on in batches
 /// at most this often.
 const CHANGE_BATCH: Duration = Duration::from_millis(50);
+/// When a program ends, or the process that asked to run again does, the
+/// terminal stays saved this long: when the computer shuts down, programs end
+/// a moment before the server does, and they should come back.
+const GRACE: Duration = Duration::from_secs(5);
+/// Changes are saved together after this pause.
+const SAVE_DELAY: Duration = Duration::from_millis(100);
+/// How often the processes that asked to run again are looked at.
+const WATCH_EVERY: Duration = Duration::from_secs(1);
+/// Processes a terminal remembers report times for.
+const MAX_REPORTERS: usize = 64;
+/// Lets programs ask to run again when the server runs with administrator
+/// rights, which it otherwise refuses.
+pub const RESUME_ELEVATED_ENV: &str = "PANALLEL_CORE_RESUME_ELEVATED";
 
 /// Runs the server in this process until it is stopped.
 pub fn run(paths: &Paths) -> Result<()> {
@@ -64,17 +85,58 @@ pub fn run(paths: &Paths) -> Result<()> {
 struct Entry {
     held: HeldTerminal,
     screen: Screen,
+    /// It runs the user's shell, so it starts again on its own after a restart.
+    shell: bool,
+    /// What a program in it asked to run after a restart.
+    record: Option<Record>,
+    /// Since when the record's owner is gone; the record goes after [`GRACE`].
+    owner_gone: Option<Instant>,
+    /// It came back after a restart; nothing runs until `terminal.resume`.
+    waiting: bool,
+    /// A `terminal.resume` is under way.
+    starting: bool,
+    /// When its program ended. It stays saved for [`GRACE`] after.
+    ended: Option<Instant>,
+    /// The time of the last accepted report, per reporting process.
+    report_times: HashMap<u32, u64>,
 }
 
+/// What the server knows about a terminal beyond what the holder keeps.
+#[derive(Default, Clone)]
+struct Meta {
+    shell: bool,
+    /// A record with owner 0 belongs to the terminal's first program.
+    record: Option<Record>,
+}
+
+/// A start the holder has not answered yet.
+struct Pending {
+    reply: oneshot::Sender<Result<HeldTerminal, String>>,
+    meta: Meta,
+}
+
+/// A resume report: terminal id, the text after `7577;`, seconds since the epoch.
+type Report = (u32, Vec<u8>, u64);
+
 struct Core {
+    paths: Paths,
     terms: Mutex<BTreeMap<u32, Entry>>,
     holder: mpsc::UnboundedSender<Vec<u8>>,
     events: broadcast::Sender<Event>,
     changes: mpsc::UnboundedSender<(u32, Change)>,
-    pending: Mutex<HashMap<u64, oneshot::Sender<Result<HeldTerminal, String>>>>,
+    pending: Mutex<HashMap<u64, Pending>>,
     next_req: AtomicU64,
+    next_id: AtomicU32,
     stopping: AtomicBool,
     stop: watch::Sender<bool>,
+    /// Programs may ask to run again (OSC 7577).
+    resume: bool,
+    reports: mpsc::UnboundedSender<Report>,
+    /// Asks for the terminals to be saved.
+    save_soon: Wake,
+    /// Held while saving; once `frozen`, nothing is saved any more.
+    saving: Mutex<Vec<Saved>>,
+    frozen: AtomicBool,
 }
 
 async fn serve(paths: &Paths) -> Result<()> {
@@ -133,27 +195,79 @@ async fn serve(paths: &Paths) -> Result<()> {
     });
     let (stop, mut stopped) = watch::channel(false);
     let (changes, changes_rx) = mpsc::unbounded_channel();
+    let (reports, reports_rx) = mpsc::unbounded_channel();
+    let resume =
+        !platform::is_elevated() || std::env::var(RESUME_ELEVATED_ENV).is_ok_and(|v| v == "1");
+    if !resume {
+        info!("running with administrator rights: programs cannot ask to run again");
+    }
+    let mut saved: HashMap<u32, Saved> = restore::load(paths)
+        .into_iter()
+        .map(|mut s| {
+            if !resume {
+                s.record = None;
+            }
+            (s.id, s)
+        })
+        .collect();
+    let last_id = terminals
+        .iter()
+        .map(|t| t.id)
+        .chain(saved.keys().copied())
+        .max()
+        .unwrap_or(0);
     let core = Arc::new(Core {
+        paths: paths.clone(),
         terms: Mutex::new(BTreeMap::new()),
         holder: holder_tx,
         events: broadcast::channel(EVENT_BACKLOG).0,
         changes,
         pending: Mutex::new(HashMap::new()),
         next_req: AtomicU64::new(1),
+        next_id: AtomicU32::new(last_id + 1),
         stopping: AtomicBool::new(false),
         stop,
+        resume,
+        reports,
+        save_soon: Wake::new(),
+        saving: Mutex::new(Vec::new()),
+        frozen: AtomicBool::new(false),
     });
+    // A fresh holder means the terminals ended with the computer: bring them back.
+    let fresh = terminals.is_empty();
     let count = terminals.len();
     for held in terminals {
         let history = tails.remove(&held.id).unwrap_or_default();
-        core.insert(held, history)?;
+        let meta = match saved
+            .remove(&held.id)
+            .filter(|s| s.created_at == held.created_at)
+        {
+            Some(s) => Meta {
+                shell: s.shell,
+                record: s.record,
+            },
+            None => Meta {
+                shell: held.argv == platform::default_shell(None),
+                record: None,
+            },
+        };
+        core.insert(held, history, meta)?;
     }
     tokio::spawn(core.clone().forward_changes(changes_rx));
+    tokio::spawn(core.clone().take_reports(reports_rx));
+    tokio::spawn(core.clone().keep_saved());
+    tokio::spawn(core.clone().watch_owners());
 
     let mut holder_task = {
         let core = core.clone();
         tokio::spawn(async move { core.listen_to_holder(from_holder).await })
     };
+    if fresh && !saved.is_empty() {
+        let mut saved: Vec<Saved> = saved.into_values().collect();
+        saved.sort_by_key(|s| s.id);
+        core.restore(saved).await;
+    }
+    core.save_soon.notify_one();
 
     let mut listener =
         ipc::Listener::bind(&paths.server_endpoint()).context("cannot open the server endpoint")?;
@@ -237,7 +351,8 @@ fn parse_id(id: &str) -> RpcResult<u32> {
 }
 
 impl Core {
-    fn insert(&self, held: HeldTerminal, history: Vec<u8>) -> Result<()> {
+    /// Adds a terminal the holder runs, in place of a waiting one with its id.
+    fn insert(&self, held: HeldTerminal, history: Vec<u8>, meta: Meta) -> Result<()> {
         let id = held.id;
         let holder = self.holder.clone();
         let respond: Respond = Box::new(move |bytes| {
@@ -247,13 +362,138 @@ impl Core {
         let notify: Notify = Box::new(move |change| {
             let _ = changes.send((id, change));
         });
+        let reports = self.reports.clone();
+        let resume: OnResume = Box::new(move |body| {
+            let _ = reports.send((id, body, now_secs()));
+        });
+        let hooks = Hooks {
+            respond,
+            notify,
+            resume,
+        };
         let exit = held.exited.then_some(held.exit_code);
-        let screen = Screen::spawn(id, held.cols, held.rows, history, exit, respond, notify)?;
-        self.terms
-            .lock()
-            .unwrap()
-            .insert(id, Entry { held, screen });
+        let screen = Screen::spawn(id, held.cols, held.rows, history, exit, hooks)?;
+        // A command run again belongs to the new first program until it reports.
+        let record = meta.record.map(|mut record| {
+            if record.owner == 0 {
+                record.owner = held.pid.unwrap_or(0);
+                record.owner_start = platform::process_start(record.owner);
+            }
+            record
+        });
+        self.terms.lock().unwrap().insert(
+            id,
+            Entry {
+                held,
+                screen,
+                shell: meta.shell,
+                record,
+                owner_gone: None,
+                waiting: false,
+                starting: false,
+                ended: None,
+                report_times: HashMap::new(),
+            },
+        );
         Ok(())
+    }
+
+    /// Adds a terminal that came back after a restart and waits for the user.
+    fn insert_waiting(&self, saved: Saved) {
+        let held = HeldTerminal {
+            id: saved.id,
+            argv: saved.argv,
+            cwd: saved.cwd,
+            name: saved.name,
+            labels: saved.labels,
+            pid: None,
+            cols: saved.cols,
+            rows: saved.rows,
+            created_at: saved.created_at,
+            exited: true,
+            exit_code: None,
+            token: None,
+        };
+        let screen = match Screen::spawn(
+            held.id,
+            held.cols,
+            held.rows,
+            Vec::new(),
+            Some(None),
+            Hooks::none(),
+        ) {
+            Ok(screen) => screen,
+            Err(e) => {
+                error!(id = held.id, "cannot bring a terminal back: {e:#}");
+                return;
+            }
+        };
+        self.terms.lock().unwrap().insert(
+            held.id,
+            Entry {
+                held,
+                screen,
+                shell: saved.shell,
+                record: saved.record,
+                owner_gone: None,
+                waiting: true,
+                starting: false,
+                ended: None,
+                report_times: HashMap::new(),
+            },
+        );
+    }
+
+    /// Brings saved terminals back with a fresh holder: shells start again,
+    /// anything else waits for the user.
+    async fn restore(self: &Arc<Self>, saved: Vec<Saved>) {
+        let mut shells = Vec::new();
+        let mut waiting = 0;
+        for mut saved in saved {
+            // The folder a program named is gone: do not run its command elsewhere.
+            if saved
+                .record
+                .as_ref()
+                .and_then(|r| r.cwd.as_deref())
+                .is_some_and(|dir| !Path::new(dir).is_dir())
+            {
+                saved.record = None;
+            }
+            if saved.shell && saved.record.is_none() {
+                let core = self.clone();
+                shells.push(tokio::spawn(async move { core.restart_shell(saved).await }));
+            } else {
+                waiting += 1;
+                self.insert_waiting(saved);
+            }
+        }
+        let restarted = shells.len();
+        for shell in shells {
+            let _ = shell.await;
+        }
+        info!(restarted, waiting, "terminals came back");
+    }
+
+    async fn restart_shell(&self, saved: Saved) {
+        let spec = SpawnSpec {
+            id: Some(saved.id),
+            token: None,
+            argv: platform::default_shell(None),
+            cwd: existing_dir(&saved.cwd),
+            env: None,
+            cols: saved.cols,
+            rows: saved.rows,
+            name: saved.name.clone(),
+            labels: saved.labels.clone(),
+        };
+        let meta = Meta {
+            shell: true,
+            record: None,
+        };
+        if let Err(e) = self.spawn(spec, meta).await {
+            warn!(id = saved.id, "cannot start the shell again: {e}");
+            self.insert_waiting(saved);
+        }
     }
 
     /// Turns what the screens report into events, in batches.
@@ -304,8 +544,10 @@ impl Core {
                 kind::CONTROL => match serde_json::from_slice::<FromHolder>(&frame.payload)? {
                     FromHolder::Spawned { req, terminal } => {
                         let id = terminal.id;
+                        let pending = self.pending.lock().unwrap().remove(&req);
+                        let meta = pending.as_ref().map(|p| p.meta.clone()).unwrap_or_default();
                         let result = self
-                            .insert(terminal.clone(), Vec::new())
+                            .insert(terminal.clone(), Vec::new(), meta)
                             .map(|()| terminal)
                             .map_err(|e| format!("{e:#}"));
                         match &result {
@@ -319,13 +561,17 @@ impl Core {
                             }
                             Err(e) => error!("{e}"),
                         }
-                        self.resolve(req, result);
+                        if let Some(pending) = pending {
+                            let _ = pending.reply.send(result);
+                        }
+                        self.save_soon.notify_one();
                     }
                     FromHolder::Failed { req, message } => self.resolve(req, Err(message)),
                     FromHolder::Exited { id, exit_code } => {
                         if let Some(entry) = self.terms.lock().unwrap().get_mut(&id) {
                             entry.held.exited = true;
                             entry.held.exit_code = exit_code;
+                            entry.ended = Some(Instant::now());
                             entry.screen.exited(exit_code);
                         }
                     }
@@ -338,8 +584,8 @@ impl Core {
     }
 
     fn resolve(&self, req: u64, result: Result<HeldTerminal, String>) {
-        if let Some(tx) = self.pending.lock().unwrap().remove(&req) {
-            let _ = tx.send(result);
+        if let Some(pending) = self.pending.lock().unwrap().remove(&req) {
+            let _ = pending.reply.send(result);
         }
     }
 
@@ -420,7 +666,7 @@ impl Core {
                 protocol: PROTOCOL,
                 version: crate::VERSION.to_owned(),
                 pid: std::process::id(),
-                features: ["attach", "labels", "status", "events"]
+                features: ["attach", "labels", "status", "events", "resume"]
                     .map(str::to_owned)
                     .to_vec(),
             }),
@@ -471,11 +717,16 @@ impl Core {
                 self.kill(parse_id(&params.id)?)?;
                 to_value(Empty {})
             }
+            "terminal.resume" => to_value(self.resume(parse(params)?).await?),
             "server.stop" => {
                 let params: StopParams = parse(params)?;
+                let all = params.all.unwrap_or(false);
                 self.stopping.store(true, Ordering::SeqCst);
-                if params.all.unwrap_or(false) {
-                    info!("stopping every terminal");
+                // Save one last time: every terminal, or none when all end for good.
+                let forget = all && !params.keep.unwrap_or(false);
+                self.save_last(forget);
+                if all {
+                    info!(forget, "stopping every terminal");
                     self.to_holder(&ToHolder::Shutdown);
                 }
                 let _ = self.stop.send(true);
@@ -489,12 +740,12 @@ impl Core {
     }
 
     async fn start(&self, params: StartParams) -> RpcResult<TerminalInfo> {
-        let argv = params
-            .argv
-            .filter(|a| !a.is_empty())
-            .unwrap_or_else(|| crate::platform::default_shell(params.env.as_ref()));
+        let argv = params.argv.filter(|a| !a.is_empty());
+        let shell = argv.is_none();
         let spec = SpawnSpec {
-            argv,
+            id: None,
+            token: None,
+            argv: argv.unwrap_or_else(|| platform::default_shell(params.env.as_ref())),
             cwd: params.cwd,
             env: params.env,
             cols: params.cols.unwrap_or(DEFAULT_COLS).clamp(2, 1000),
@@ -502,9 +753,33 @@ impl Core {
             name: params.name.filter(|n| !n.is_empty()),
             labels: params.labels.unwrap_or_default(),
         };
+        self.spawn(
+            spec,
+            Meta {
+                shell,
+                record: None,
+            },
+        )
+        .await
+    }
+
+    /// Asks the holder to start a terminal and waits for it.
+    async fn spawn(&self, mut spec: SpawnSpec, meta: Meta) -> RpcResult<TerminalInfo> {
+        if spec.id.is_none() {
+            spec.id = Some(self.next_id.fetch_add(1, Ordering::SeqCst));
+        }
+        if self.resume {
+            match Token::generate() {
+                Ok(token) => spec.token = Some(token),
+                Err(e) => warn!("no resume token for a new terminal: {e:#}"),
+            }
+        }
         let req = self.next_req.fetch_add(1, Ordering::SeqCst);
-        let (tx, rx) = oneshot::channel();
-        self.pending.lock().unwrap().insert(req, tx);
+        let (reply, rx) = oneshot::channel();
+        self.pending
+            .lock()
+            .unwrap()
+            .insert(req, Pending { reply, meta });
         self.to_holder(&ToHolder::Spawn { req, spec });
         let held = match tokio::time::timeout(START_TIMEOUT, rx).await {
             Ok(Ok(Ok(held))) => held,
@@ -541,6 +816,10 @@ impl Core {
     fn running(&self, id: u32) -> RpcResult<()> {
         match self.terms.lock().unwrap().get(&id) {
             None => Err(not_found(id)),
+            Some(e) if e.waiting => Err(RpcError::new(
+                code::NOT_RUNNING,
+                format!("terminal {id} waits to run again; resume it first"),
+            )),
             Some(e) if e.held.exited => Err(RpcError::new(
                 code::NOT_RUNNING,
                 format!("the program in terminal {id} has ended"),
@@ -570,6 +849,7 @@ impl Core {
         drop(terms);
         self.to_holder(&ToHolder::Resize { id, cols, rows });
         let _ = self.changes.send((id, Change::Live));
+        self.save_soon.notify_one();
     }
 
     fn kill(&self, id: u32) -> RpcResult<()> {
@@ -585,8 +865,256 @@ impl Core {
             entry.screen.exited(None);
         }
         self.to_holder(&ToHolder::Remove { id });
+        self.save_soon.notify_one();
         info!(id, "terminal killed");
         Ok(())
+    }
+
+    /// Runs a waiting terminal's command again, or the user's shell instead.
+    async fn resume(&self, params: ResumeParams) -> RpcResult<TerminalInfo> {
+        let id = parse_id(&params.id)?;
+        let shell = params.shell.unwrap_or(false);
+        let (spec, meta) = {
+            let mut terms = self.terms.lock().unwrap();
+            let entry = terms.get_mut(&id).ok_or_else(|| not_found(id))?;
+            if !entry.waiting || entry.starting {
+                return Err(RpcError::new(
+                    code::NOT_WAITING,
+                    format!("terminal {id} is not waiting to run again"),
+                ));
+            }
+            let held = &entry.held;
+            let (argv, cwd, meta) = match &entry.record {
+                _ if shell => (
+                    platform::default_shell(None),
+                    existing_dir(&held.cwd),
+                    Meta {
+                        shell: true,
+                        record: None,
+                    },
+                ),
+                Some(record) => {
+                    if let Some(dir) = &record.cwd
+                        && !Path::new(dir).is_dir()
+                    {
+                        return Err(RpcError::new(
+                            code::START_FAILED,
+                            format!("the folder {dir} no longer exists"),
+                        ));
+                    }
+                    let mut argv = record.argv.clone();
+                    argv[0] =
+                        program_path(&argv[0]).map_err(|e| RpcError::new(code::START_FAILED, e))?;
+                    let cwd = record.cwd.clone().or_else(|| existing_dir(&held.cwd));
+                    // Until the program reports again, the record is its.
+                    let record = Record {
+                        owner: 0,
+                        owner_start: None,
+                        ..record.clone()
+                    };
+                    let meta = Meta {
+                        shell: entry.shell,
+                        record: Some(record),
+                    };
+                    (argv, cwd, meta)
+                }
+                None => (
+                    held.argv.clone(),
+                    existing_dir(&held.cwd),
+                    Meta {
+                        shell: entry.shell,
+                        record: None,
+                    },
+                ),
+            };
+            let spec = SpawnSpec {
+                id: Some(id),
+                token: None,
+                argv,
+                cwd,
+                env: None,
+                cols: held.cols,
+                rows: held.rows,
+                name: held.name.clone(),
+                labels: held.labels.clone(),
+            };
+            entry.starting = true;
+            (spec, meta)
+        };
+        let result = self.spawn(spec, meta).await;
+        if result.is_err()
+            && let Some(entry) = self.terms.lock().unwrap().get_mut(&id)
+        {
+            entry.starting = false;
+        }
+        if result.is_ok() {
+            info!(id, shell, "terminal runs again");
+        }
+        result
+    }
+
+    /// Acts on resume reports as they come.
+    async fn take_reports(self: Arc<Self>, mut reports: mpsc::UnboundedReceiver<Report>) {
+        while let Some((id, body, now)) = reports.recv().await {
+            if self.take_report(id, &body, now) {
+                let _ = self.changes.send((id, Change::Live));
+                self.save_soon.notify_one();
+            }
+        }
+    }
+
+    /// Checks one resume report. Returns whether the terminal's record changed.
+    fn take_report(&self, id: u32, body: &[u8], now: u64) -> bool {
+        if !self.resume {
+            return false;
+        }
+        let mut terms = self.terms.lock().unwrap();
+        let Some(entry) = terms.get_mut(&id) else {
+            return false;
+        };
+        let Some(token) = &entry.held.token else {
+            return false;
+        };
+        let verdict = resume::check(body, token, now);
+        let owns = |entry: &Entry, pid: u32| entry.record.as_ref().is_some_and(|r| r.owner == pid);
+        let (pid, time, request) = match verdict {
+            Verdict::Ignored | Verdict::Rejected { pid: None } => return false,
+            Verdict::Rejected { pid: Some(pid) } => {
+                return owns(entry, pid) && entry.record.take().is_some();
+            }
+            Verdict::Accepted { pid, time, request } => (pid, time, request),
+        };
+        if entry
+            .report_times
+            .get(&pid)
+            .is_some_and(|&last| time < last)
+        {
+            return false;
+        }
+        // The process must run; when it started tells it from a later one with its pid.
+        let Some(start) = platform::process_start(pid) else {
+            return owns(entry, pid) && entry.record.take().is_some();
+        };
+        if entry.report_times.len() >= MAX_REPORTERS && !entry.report_times.contains_key(&pid) {
+            entry.report_times.clear();
+        }
+        entry.report_times.insert(pid, time);
+        match request {
+            resume::Request::Clear => owns(entry, pid) && entry.record.take().is_some(),
+            resume::Request::Command { argv, cwd } => {
+                let record = Record {
+                    argv,
+                    cwd,
+                    owner: pid,
+                    owner_start: Some(start),
+                };
+                entry.owner_gone = None;
+                if entry.record.as_ref() == Some(&record) {
+                    return false;
+                }
+                entry.record = Some(record);
+                true
+            }
+        }
+    }
+
+    /// Drops records whose process ended, a moment after: when the computer
+    /// shuts down, programs end before the server and should come back.
+    async fn watch_owners(self: Arc<Self>) {
+        let mut tick = tokio::time::interval(WATCH_EVERY);
+        loop {
+            tick.tick().await;
+            let mut changed = Vec::new();
+            let mut save = false;
+            {
+                let mut terms = self.terms.lock().unwrap();
+                for (id, entry) in terms.iter_mut() {
+                    // An ended terminal leaves the saved list once the moment has passed.
+                    if entry.ended.is_some_and(|t| {
+                        t.elapsed() >= GRACE && t.elapsed() < GRACE + WATCH_EVERY * 2
+                    }) {
+                        save = true;
+                    }
+                    if entry.waiting {
+                        continue;
+                    }
+                    let Some(record) = &entry.record else {
+                        continue;
+                    };
+                    let alive = platform::process_start(record.owner)
+                        .is_some_and(|start| record.owner_start.is_none_or(|s| s == start));
+                    if alive {
+                        entry.owner_gone = None;
+                        continue;
+                    }
+                    let gone = *entry.owner_gone.get_or_insert_with(Instant::now);
+                    if gone.elapsed() >= GRACE {
+                        entry.record = None;
+                        entry.owner_gone = None;
+                        changed.push(*id);
+                    }
+                }
+            }
+            for id in &changed {
+                let _ = self.changes.send((*id, Change::Live));
+            }
+            if save || !changed.is_empty() {
+                self.save_soon.notify_one();
+            }
+        }
+    }
+
+    /// What is saved: terminals that run, wait, or ended only a moment ago.
+    fn saved(&self) -> Vec<Saved> {
+        let terms = self.terms.lock().unwrap();
+        terms
+            .values()
+            .filter(|e| e.waiting || !e.held.exited || e.ended.is_some_and(|t| t.elapsed() < GRACE))
+            .map(|e| Saved {
+                id: e.held.id,
+                argv: e.held.argv.clone(),
+                shell: e.shell,
+                cwd: e.held.cwd.clone(),
+                name: e.held.name.clone(),
+                labels: e.held.labels.clone(),
+                cols: e.held.cols,
+                rows: e.held.rows,
+                created_at: e.held.created_at,
+                record: e.record.clone(),
+                waiting: e.waiting,
+            })
+            .collect()
+    }
+
+    /// Saves the terminals shortly after something changes.
+    async fn keep_saved(self: Arc<Self>) {
+        loop {
+            self.save_soon.notified().await;
+            tokio::time::sleep(SAVE_DELAY).await;
+            let mut last = self.saving.lock().unwrap();
+            if self.frozen.load(Ordering::SeqCst) {
+                return;
+            }
+            let now = self.saved();
+            if *last == now {
+                continue;
+            }
+            match restore::save(&self.paths, &now) {
+                Ok(()) => *last = now,
+                Err(e) => warn!("cannot save the terminals: {e:#}"),
+            }
+        }
+    }
+
+    /// Saves for the last time before stopping; `forget` saves no terminal.
+    fn save_last(&self, forget: bool) {
+        let mut last = self.saving.lock().unwrap();
+        let now = if forget { Vec::new() } else { self.saved() };
+        if let Err(e) = restore::save(&self.paths, &now) {
+            warn!("cannot save the terminals: {e:#}");
+        }
+        *last = now;
+        self.frozen.store(true, Ordering::SeqCst);
     }
 
     async fn prepare_attach(
@@ -682,7 +1210,78 @@ fn info_of(entry: &Entry) -> TerminalInfo {
         attached: entry.screen.attached(),
         created_at: held.created_at,
         program_status: entry.screen.program_status(),
+        resume: match (&entry.record, entry.waiting) {
+            (Some(record), _) => Some(ResumeInfo {
+                argv: record.argv.clone(),
+                cwd: record.cwd.clone(),
+                reported: true,
+            }),
+            (None, true) => Some(ResumeInfo {
+                argv: held.argv.clone(),
+                cwd: held.cwd.clone(),
+                reported: false,
+            }),
+            (None, false) => None,
+        },
+        waiting: entry.waiting,
     }
+}
+
+/// `dir` when it is a folder that exists.
+fn existing_dir(dir: &Option<String>) -> Option<String> {
+    dir.clone().filter(|d| Path::new(d).is_dir())
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// The program to start for a command a program reported. On Windows only
+/// program files (.exe, .com) run: a batch file would have its arguments read
+/// by the command interpreter, and they must reach the program unchanged.
+#[cfg(windows)]
+fn program_path(program: &str) -> Result<String, String> {
+    let runnable = |p: &Path| {
+        p.is_file()
+            && p.extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("exe") || e.eq_ignore_ascii_case("com"))
+    };
+    if resume::is_absolute(program, true) {
+        let path = Path::new(program);
+        return if runnable(path) {
+            Ok(program.to_owned())
+        } else if path.is_file() {
+            Err(format!("{program} is not a program file (.exe)"))
+        } else {
+            Err(format!("cannot find {program}"))
+        };
+    }
+    let has_extension = Path::new(program).extension().is_some();
+    let dirs = std::env::var_os("PATH").unwrap_or_default();
+    for dir in std::env::split_paths(&dirs) {
+        let candidates = if has_extension {
+            vec![dir.join(program)]
+        } else {
+            vec![
+                dir.join(format!("{program}.exe")),
+                dir.join(format!("{program}.com")),
+            ]
+        };
+        if let Some(found) = candidates.into_iter().find(|c| runnable(c)) {
+            return Ok(found.to_string_lossy().into_owned());
+        }
+    }
+    Err(format!("cannot find the program {program}"))
+}
+
+/// The program to start for a command a program reported: found on `PATH`
+/// when it starts, without a shell.
+#[cfg(unix)]
+fn program_path(program: &str) -> Result<String, String> {
+    Ok(program.to_owned())
 }
 
 /// Sends events over a subscribed connection until the client goes away.

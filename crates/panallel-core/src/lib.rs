@@ -17,6 +17,8 @@ pub mod logging;
 pub mod paths;
 pub mod platform;
 pub mod protocol;
+pub mod restore;
+pub mod resume;
 pub mod screen;
 pub mod server;
 pub mod status;

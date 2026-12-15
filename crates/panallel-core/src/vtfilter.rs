@@ -12,8 +12,8 @@
 //! unchanged and in order.
 //!
 //! On the way it notes what the server itself acts on (see [`Signal`]): status
-//! reports, which are meant for the server and are removed too, the start of a
-//! shell prompt and full resets, which pass through.
+//! and resume reports, which are meant for the server and are removed too, the
+//! start of a shell prompt and full resets, which pass through.
 
 /// Longest OSC string held back to check for a query. Queries are short; a
 /// longer string passes through as it arrives.
@@ -35,6 +35,9 @@ pub enum Signal {
     Status { body: Vec<u8>, len: usize },
     /// `OSC 7501 ; ?`: the program asks whether status reports are supported.
     StatusQuery,
+    /// An OSC 7577 resume report: the text after `7577;`. Only complete
+    /// sequences are noted; one too long to hold passes through unread.
+    Resume(Vec<u8>),
     /// `OSC 133 ; A`: the shell starts a new prompt.
     Prompt,
     /// `ESC c`: a full reset.
@@ -228,6 +231,12 @@ impl QueryFilter {
                         }
                     });
                     true
+                } else if let Some(report) = body.strip_prefix(b"7577;") {
+                    // `?` is reserved and means nothing yet.
+                    if report != b"?" {
+                        self.signals.push(Signal::Resume(report.to_vec()));
+                    }
+                    true
                 } else {
                     if body == b"133;A" || body.starts_with(b"133;A;") {
                         self.signals.push(Signal::Prompt);
@@ -390,6 +399,16 @@ mod tests {
         assert!(filter.take_signals().is_empty());
         // A report split across chunks.
         assert_eq!(run(&[b"\x1b]75", b"01;state=done", b"\x07x"]), b"x");
+        // Resume reports are for the server too.
+        let out = filter.filter(b"a\x1b]7577;pid=1:mac=00\x1b\\b\x1b]7577;?\x07c");
+        assert_eq!(out, b"abc");
+        assert_eq!(
+            filter.take_signals(),
+            [Signal::Resume(b"pid=1:mac=00".to_vec())]
+        );
+        // A report cut short by another sequence is not complete, and not noted.
+        filter.filter(b"\x1b]7577;pid=1\x1b[0m");
+        assert!(filter.take_signals().is_empty());
         // Other OSC 133 marks are not prompts.
         filter.filter(b"\x1b]133;B\x07\x1b]133;C\x07");
         assert!(filter.take_signals().is_empty());

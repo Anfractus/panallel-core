@@ -8,12 +8,13 @@ It draws nothing on its own. Panallel and any other client connect to it through
 
 panallel-core is built by [Anfractus](https://github.com/Anfractus).
 
-> **Status:** early preview. Persistent local terminals and status reports work today on Windows, macOS and Linux; reopening programs after a reboot, remote machines and files are next. There are no prebuilt releases yet. Star or watch the repository to follow along.
+> **Status:** early preview. Persistent local terminals, status reports and terminals that come back after a reboot work today on Windows, macOS and Linux; remote machines and files are next. There are no prebuilt releases yet. Star or watch the repository to follow along.
 
 ## Highlights
 
 - **Persistent terminals.** Programs keep running when you close the window. Reattach from any client and see the screen exactly as it was.
 - **Survives restarts and updates.** A tiny holder process owns every terminal, so the engine can crash, restart or upgrade without killing a single program.
+- **Back after a reboot.** Restart your computer and your terminals are there again: shells reopen in their folders, and programs that asked to come back wait for one key to run again.
 - **Your agents, on your servers.** Add your own server or VPS over SSH and run agents there. They keep working while your laptop is closed.
 - **Files and commands on every machine.** Run a command, read and write files, and watch folders on any connected machine, so apps can show file trees and diffs for remote projects too.
 - **Your workspace, everywhere.** Clients can keep their own layout on each machine, so you find the same tabs and splits from any computer.
@@ -31,6 +32,7 @@ panallel-core ls                         # list your terminals
 panallel-core attach <id>                # jump back in (ctrl+] to detach)
 panallel-core read <id> --lines 50       # print the latest output
 panallel-core wait <id> --status done    # wait until the program is done (or ends)
+panallel-core resume <id>                # after a reboot, run the program again
 panallel-core kill <id>                  # end a terminal and its program
 panallel-core server stop                # stop the engine; your programs keep running
 ```
@@ -43,6 +45,11 @@ still there, with what each program last reported, such as `working 40%` or
 reports one of the states you name, or passes on its exit code when it ends.
 Programs started in a terminal find its id in `PANALLEL_CORE_TERMINAL_ID`, so
 they can start, watch and wait for terminals of their own.
+
+After a reboot your terminals come back with their names and folders. Shells
+start again on their own. Other programs wait until you choose: `resume <id>`
+runs the program again, and `resume <id> --shell` opens your shell there
+instead. Nothing a program asked for runs without you.
 
 Coming next:
 

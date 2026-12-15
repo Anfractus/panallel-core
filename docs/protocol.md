@@ -42,7 +42,7 @@ Each message is one line of JSON-RPC 2.0, ended by `\n`. Requests without an
 
 ```json
 {"jsonrpc":"2.0","id":1,"method":"hello","params":{"client":"my-tool"}}
-{"jsonrpc":"2.0","id":1,"result":{"protocol":1,"version":"0.1.0","pid":4242,"features":["attach","labels","status","events"]}}
+{"jsonrpc":"2.0","id":1,"result":{"protocol":1,"version":"0.1.0","pid":4242,"features":["attach","labels","status","events","resume"]}}
 ```
 
 **Compatibility rule.** Within a protocol generation, fields are only added,
@@ -62,8 +62,9 @@ not know. A breaking change starts a new generation.
 | `terminal.resize` | `id`, `cols`, `rows` | `{}` |
 | `terminal.kill` | `id` | `{}` |
 | `terminal.attach` | `id`, `cols?`, `rows?` | terminal, then frames |
+| `terminal.resume` | `id`, `shell?` | terminal |
 | `events.subscribe` | none | `{}`, then events |
-| `server.stop` | `all?` | `{}` |
+| `server.stop` | `all?`, `keep?` | `{}` |
 
 Without `argv`, `terminal.start` runs the user's shell. Without `cwd` it starts in
 the user's home folder. `env`, when given, is the program's whole environment.
@@ -95,13 +96,17 @@ A **terminal** looks like this:
 `status` is `running` or `exited`; an exited terminal also has `exit_code` when
 it is known. `program_status` lists what the programs in the terminal reported
 about themselves (see [Program status](#program-status)); it is left out when
-they reported nothing. Exited terminals stay listed, with their last screen readable,
+they reported nothing. `waiting` and `resume` describe terminals that came back
+after a restart (see [Coming back after a restart](#coming-back-after-a-restart)).
+Exited terminals stay listed, with their last screen readable,
 until `terminal.kill` removes them. `terminal.kill` on a running terminal ends
 its program first.
 
 `server.stop` stops the server. Programs keep running in the holder, and the
 next server picks them up with their screens. With `all: true` every program
-ends as well.
+ends as well, and the terminals are forgotten; with `keep: true` too, they come
+back the next time the server starts, as after a restart of the computer (see
+[Coming back after a restart](#coming-back-after-a-restart)).
 
 ## Attaching
 
@@ -185,6 +190,65 @@ text. The rules that keep the records honest:
 Unix epoch. After a server restart the records are rebuilt from the output the
 holder kept.
 
+## Coming back after a restart
+
+The server keeps its terminals saved in its state folder, in a file only the
+user can read. When the computer restarts and the server starts again, the
+terminals come back with their ids, names, labels, folders and sizes:
+
+- A terminal that ran the user's shell starts the shell again on its own.
+- Any other terminal comes back **waiting**: `waiting` is `true`, `status` is
+  `exited`, and `resume` says what it would run. Nothing runs until a client
+  calls `terminal.resume`; with `shell: true` it starts the user's shell in the
+  terminal's folder instead. `terminal.write` and `terminal.resize` fail with
+  -32002 until then, and `terminal.resume` on any other terminal fails with
+  -32004.
+
+```json
+"waiting": true,
+"resume": {"argv": ["nvim", "-S", "/home/me/.local/state/nvim/sessions/web.vim"], "cwd": "/home/me/web", "reported": true}
+```
+
+`reported` is `true` when a program in the terminal asked for the command (see
+below), and `false` when it is the command the terminal was started with. A
+running terminal has `resume` only when a program in it asked for one. `argv`
+is untrusted text: show it escaped, and never pass it to a shell.
+
+Environment variables are never saved; programs that come back get the
+server's environment. A terminal whose program has ended does not come back,
+unless it ended in the last few seconds before the server stopped, as programs
+do while the computer shuts down. Terminals removed with `terminal.kill` or
+ended with `server.stop` and `all` never come back.
+
+### Asking to run again
+
+Programs ask to be started again after a restart with OSC 7577, the Program
+Resume Protocol. Each terminal's first program gets a random token in
+`OSC7577_TOKEN`; a program holding it reports the command that brings it back:
+
+```
+ESC ] 7577 ; pid=74877:time=1795543200:argv=bnZpbQ==,LVM=:cwd=L2hvbWUvbWUvd2Vi:mac=<hex> ESC \
+```
+
+`argv` elements and `cwd` are base64 UTF-8; the program is an absolute path or
+a name looked up on `PATH`. `mac` is the SHA-256, in lowercase hex, of the body
+before `:mac=`, a `:` and the token. `clear=1` in place of `argv` withdraws the
+request. The server:
+
+- ignores a report whose `mac` is wrong or whose `time` is more than 60 seconds
+  from its clock, or older than the last one it accepted from that process;
+- rejects a report that breaks any other rule (a malformed or repeated key, a
+  relative path, a control character, a key in `need` it does not know), and
+  forgets what that process asked for before;
+- keeps one request per terminal, from the last report, and forgets it a few
+  seconds after the process that asked ends;
+- never passes on a token from its own environment, removes the reports from
+  the output sent to clients, and does not accept any when it runs with
+  administrator rights (set `PANALLEL_CORE_RESUME_ELEVATED=1` to allow it).
+
+On Windows only program files (`.exe`, `.com`) run again: a batch file would
+have its arguments read by the command interpreter.
+
 ## Programs in a terminal
 
 Every program started in a terminal gets these environment variables:
@@ -195,6 +259,7 @@ Every program started in a terminal gets these environment variables:
 | `COLORTERM` | `truecolor` |
 | `PANALLEL_CORE_TERMINAL_ID` | The terminal's id |
 | `PANALLEL_CORE_HOME` | The state folder of the server that runs it, so `panallel-core` commands run inside reach the same server |
+| `OSC7577_TOKEN` | The terminal's resume token, for the first program only (see [Asking to run again](#asking-to-run-again)) |
 
 ## Errors
 
@@ -209,3 +274,4 @@ Errors use JSON-RPC error objects:
 | -32001 | No terminal has this id |
 | -32002 | The terminal's program has ended |
 | -32003 | The program could not be started |
+| -32004 | The terminal is not waiting to run again |

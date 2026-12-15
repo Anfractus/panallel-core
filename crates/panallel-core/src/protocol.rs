@@ -40,6 +40,8 @@ pub mod error {
     pub const NOT_RUNNING: i64 = -32002;
     /// The program could not be started.
     pub const START_FAILED: i64 = -32003;
+    /// The terminal is not waiting to run again.
+    pub const NOT_WAITING: i64 = -32004;
 }
 
 #[derive(Debug, Deserialize)]
@@ -162,6 +164,28 @@ pub struct TerminalInfo {
     /// before their children. Empty when they reported nothing.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub program_status: Vec<ProgramStatus>,
+    /// What the terminal runs again after the computer restarts, when that is
+    /// not simply the user's shell.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume: Option<ResumeInfo>,
+    /// The terminal came back after a restart and waits for `terminal.resume`
+    /// before anything runs in it. Its status is `exited` until then.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub waiting: bool,
+}
+
+/// A command a terminal runs again after the computer restarts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ResumeInfo {
+    /// The program, then its arguments, each passed to it unchanged and never
+    /// read by a shell. Untrusted text: show it escaped.
+    pub argv: Vec<String>,
+    /// The folder it runs in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    /// A program in the terminal asked for it (OSC 7577). Otherwise it is the
+    /// command the terminal was started with.
+    pub reported: bool,
 }
 
 /// One record a program reported about itself with OSC 7501.
@@ -301,6 +325,18 @@ pub struct StopParams {
     /// Also end every terminal and the holder.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub all: Option<bool>,
+    /// With `all`: bring the terminals back the next time the server starts,
+    /// as after a restart of the computer. Otherwise they are forgotten.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep: Option<bool>,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub struct ResumeParams {
+    pub id: String,
+    /// Start the user's shell in the terminal's folder instead of its command.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shell: Option<bool>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize, JsonSchema)]
@@ -359,8 +395,9 @@ pub fn schema() -> Value {
             "terminal.resize": method::<ResizeParams, Empty>("Change a terminal's size."),
             "terminal.kill": method::<IdParams, Empty>("End a terminal's program and forget the terminal."),
             "terminal.attach": method::<AttachParams, TerminalInfo>("Stream a terminal. After the result the connection carries binary frames."),
+            "terminal.resume": method::<ResumeParams, TerminalInfo>("Run a waiting terminal's command again, or the user's shell in its place."),
             "events.subscribe": method::<SubscribeParams, Empty>("Receive events. After the result the connection carries `event` notifications."),
-            "server.stop": method::<StopParams, Empty>("Stop the server. Terminals keep running unless `all` is set."),
+            "server.stop": method::<StopParams, Empty>("Stop the server. Terminals keep running unless `all` is set; with `keep` too, they come back the next time it starts."),
         },
         "attach_frames": {
             "header": "kind (u8), payload length (u32, little-endian)",

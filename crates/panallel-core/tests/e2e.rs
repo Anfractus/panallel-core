@@ -12,13 +12,15 @@ use panallel_core::ipc::BoxStream;
 use panallel_core::paths::Paths;
 use panallel_core::protocol::{
     AttachParams, BlockedKind, Empty, Event, ExitEvent, IdParams, ListParams, ListResult,
-    ProgramState, ReadParams, ReadResult, ResizeParams, RpcError, StartParams, TerminalInfo,
-    TerminalStatus, WriteParams, attach, error as code,
+    ProgramState, ReadParams, ReadResult, ResizeParams, ResumeParams, RpcError, StartParams,
+    TerminalInfo, TerminalStatus, WriteParams, attach, error as code,
 };
 use tokio::io::{BufReader, ReadHalf, WriteHalf};
 
 const EXE: &str = env!("CARGO_BIN_EXE_panallel-core");
 const TIMEOUT: Duration = Duration::from_secs(30);
+/// A resume token in the server's own environment, which no program may get.
+const OUTER_TOKEN: &str = "outer-token-not-for-any-program";
 
 struct Env {
     dir: tempfile::TempDir,
@@ -39,12 +41,23 @@ impl Env {
         Command::new(EXE)
             .args(args)
             .env("PANALLEL_CORE_HOME", &self.paths.home)
+            .env("OSC7577_TOKEN", OUTER_TOKEN)
+            // Test machines often run as administrator.
+            .env("PANALLEL_CORE_RESUME_ELEVATED", "1")
             .output()
             .unwrap()
     }
 
     async fn client(&self) -> Client {
         Client::connect(&self.paths, false).await.unwrap()
+    }
+
+    /// Starts the server with the command line, then connects. Tests never let
+    /// the client start it: that would run the test program as the server.
+    async fn start_and_connect(&self) -> Client {
+        let out = self.cli(&["server", "start"]);
+        assert!(out.status.success(), "server start failed: {out:?}");
+        self.client().await
     }
 }
 
@@ -142,6 +155,36 @@ async fn wait_exited(client: &mut Client, id: &str) -> TerminalInfo {
         assert!(Instant::now() < deadline, "the program did not end");
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+}
+
+/// Reads the terminal until `check` passes.
+async fn wait_info(
+    client: &mut Client,
+    id: &str,
+    what: &str,
+    check: impl Fn(&TerminalInfo) -> bool,
+) -> TerminalInfo {
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        let info = get(client, id).await;
+        if check(&info) {
+            return info;
+        }
+        assert!(Instant::now() < deadline, "{what}: {info:?}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+async fn resume(client: &mut Client, id: &str, shell: bool) -> anyhow::Result<TerminalInfo> {
+    client
+        .call(
+            "terminal.resume",
+            ResumeParams {
+                id: id.to_owned(),
+                shell: shell.then_some(true),
+            },
+        )
+        .await
 }
 
 fn rpc_code(err: anyhow::Error) -> i64 {
@@ -460,6 +503,178 @@ async fn stop_all_ends_everything() {
     assert!(String::from_utf8_lossy(&out.stdout).contains("ended 1 terminal"));
     assert!(!panallel_core::client::is_running(&env.paths).await);
     assert!(!panallel_core::client::holder_is_running(&env.paths).await);
+    // Ended on purpose, they do not come back.
+    let mut client = env.start_and_connect().await;
+    let list: ListResult = client
+        .call("terminal.list", ListParams::default())
+        .await
+        .unwrap();
+    assert!(list.terminals.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn programs_ask_to_run_again() {
+    let env = Env::new();
+    let mut client = env.client().await;
+    let t = start(&mut client, None).await;
+    wait_for(&mut client, &t.id, "ready").await;
+    // The terminal has a token of its own; the server's is not passed on.
+    write(&mut client, &t.id, &format!("token-is {OUTER_TOKEN}\r")).await;
+    wait_for(&mut client, &t.id, "token other of 32").await;
+
+    let mut events = env.client().await;
+    events.subscribe().await.unwrap();
+    write(
+        &mut client,
+        &t.id,
+        &format!("resume {EXE}|__test-program\r"),
+    )
+    .await;
+    let event = wait_event(
+        &mut events,
+        &t.id,
+        |e| matches!(e, Event::Changed { terminal } if terminal.resume.is_some()),
+    )
+    .await;
+    let Event::Changed { terminal } = event else {
+        unreachable!()
+    };
+    let again = terminal.resume.unwrap();
+    assert_eq!(again.argv, test_program());
+    assert!(again.reported);
+    assert!(again.cwd.is_some());
+    assert!(!terminal.waiting);
+    // The report is for the server, not the screen.
+    let screen = wait_for(&mut client, &t.id, "asked").await;
+    assert!(!screen.contains("7577"), "{screen}");
+    drop(events);
+
+    // The record is saved and outlives the server.
+    let out = env.cli(&["server", "stop"]);
+    assert!(out.status.success(), "{out:?}");
+    let mut client = env.start_and_connect().await;
+    let info = get(&mut client, &t.id).await;
+    assert_eq!(info.resume.map(|r| r.argv), Some(test_program()));
+
+    // The program can take it back, with the token the holder kept for it.
+    write(&mut client, &t.id, "resume-clear\r").await;
+    wait_info(&mut client, &t.id, "the record stayed", |i| {
+        i.resume.is_none()
+    })
+    .await;
+
+    // When the program that asked ends, its record goes too, after a moment.
+    write(
+        &mut client,
+        &t.id,
+        &format!("resume {EXE}|__test-program\r"),
+    )
+    .await;
+    wait_info(&mut client, &t.id, "no record", |i| i.resume.is_some()).await;
+    write(&mut client, &t.id, "exit 0\r").await;
+    wait_info(&mut client, &t.id, "the record outlived its program", |i| {
+        i.resume.is_none()
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn terminals_come_back_after_a_restart() {
+    let env = Env::new();
+    let mut client = env.client().await;
+    // A shell, a program that asks to run again, and one that does not.
+    let shell: TerminalInfo = client
+        .call(
+            "terminal.start",
+            StartParams {
+                cols: Some(80),
+                rows: Some(24),
+                name: Some("my shell".to_owned()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let asking = start(&mut client, None).await;
+    let plain = start(
+        &mut client,
+        Some(BTreeMap::from([("kind".to_owned(), "plain".to_owned())])),
+    )
+    .await;
+    wait_for(&mut client, &asking.id, "ready").await;
+    write(
+        &mut client,
+        &asking.id,
+        &format!("resume {EXE}|__test-program\r"),
+    )
+    .await;
+    wait_info(&mut client, &asking.id, "no record", |i| i.resume.is_some()).await;
+    drop(client);
+
+    // Ending everything but keeping it is what a restart of the computer does.
+    let out = env.cli(&["server", "stop", "--all", "--keep"]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stdout).contains("come back"));
+    assert!(!panallel_core::client::holder_is_running(&env.paths).await);
+
+    let mut client = env.start_and_connect().await;
+    let list: ListResult = client
+        .call("terminal.list", ListParams::default())
+        .await
+        .unwrap();
+    let ids: Vec<&str> = list.terminals.iter().map(|t| t.id.as_str()).collect();
+    assert_eq!(ids, [&shell.id, &asking.id, &plain.id]);
+
+    // The shell started again on its own, in its place.
+    let back = get(&mut client, &shell.id).await;
+    assert_eq!(back.status, TerminalStatus::Running);
+    assert!(!back.waiting);
+    assert_eq!(back.name.as_deref(), Some("my shell"));
+    assert!(back.resume.is_none());
+
+    // The programs wait for the user.
+    let back = get(&mut client, &asking.id).await;
+    assert!(back.waiting);
+    assert_eq!(back.status, TerminalStatus::Exited);
+    let again = back.resume.unwrap();
+    assert!(again.reported);
+    assert_eq!(again.argv, test_program());
+    let back = get(&mut client, &plain.id).await;
+    assert!(back.waiting);
+    assert_eq!(back.labels.get("kind").map(String::as_str), Some("plain"));
+    let again = back.resume.unwrap();
+    assert!(!again.reported);
+    assert_eq!(again.argv, test_program());
+
+    // Nothing reaches a waiting terminal, and only a waiting one resumes.
+    let err = client
+        .call::<_, Empty>(
+            "terminal.write",
+            WriteParams {
+                id: asking.id.clone(),
+                text: "x".to_owned(),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(rpc_code(err), code::NOT_RUNNING);
+    let err = resume(&mut client, &shell.id, false).await.unwrap_err();
+    assert_eq!(rpc_code(err), code::NOT_WAITING);
+
+    // Run the program again; the record belongs to it now.
+    let info = resume(&mut client, &asking.id, false).await.unwrap();
+    assert_eq!(info.status, TerminalStatus::Running);
+    assert!(!info.waiting);
+    wait_for(&mut client, &asking.id, "ready").await;
+    assert!(get(&mut client, &asking.id).await.resume.is_some());
+    let err = resume(&mut client, &asking.id, false).await.unwrap_err();
+    assert_eq!(rpc_code(err), code::NOT_WAITING);
+
+    // Or start a shell in the other one's place.
+    let info = resume(&mut client, &plain.id, true).await.unwrap();
+    assert_eq!(info.status, TerminalStatus::Running);
+    assert!(info.resume.is_none());
+    assert_eq!(info.labels.get("kind").map(String::as_str), Some("plain"));
 }
 
 /// Reads events until one about terminal `id` passes `check`.

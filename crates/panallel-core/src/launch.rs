@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 
 use crate::paths::{HOME_ENV, Paths};
 
@@ -27,14 +27,32 @@ pub fn spawn_background(paths: &Paths, args: &[&str]) -> Result<()> {
     Ok(())
 }
 
+/// This program, which must be panallel-core itself. Another program using
+/// the library, such as a test, would otherwise start copies of itself, and
+/// they would start more.
+fn this_program() -> Result<PathBuf> {
+    let exe = std::env::current_exe().context("cannot find the panallel-core program")?;
+    let name = exe
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    if name != "panallel-core" {
+        bail!(
+            "{} is not panallel-core and cannot start its server; run `panallel-core server start`",
+            exe.display()
+        );
+    }
+    Ok(exe)
+}
+
 #[cfg(unix)]
 fn runnable_exe(_paths: &Paths) -> Result<PathBuf> {
-    std::env::current_exe().context("cannot find the panallel-core program")
+    this_program()
 }
 
 #[cfg(windows)]
 fn runnable_exe(paths: &Paths) -> Result<PathBuf> {
-    let exe = std::env::current_exe().context("cannot find the panallel-core program")?;
+    let exe = this_program()?;
     let bin = paths.bin();
     if exe.starts_with(&bin) {
         return Ok(exe);
@@ -86,3 +104,13 @@ fn remove_old_copies(bin: &Path, keep: &Path) {
 #[cfg(unix)]
 #[allow(dead_code)]
 fn remove_old_copies(_bin: &Path, _keep: &Path) {}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn only_panallel_core_starts_the_server() {
+        // Tests run from their own program, which must never start copies of itself.
+        let err = super::this_program().unwrap_err().to_string();
+        assert!(err.contains("is not panallel-core"), "{err}");
+    }
+}
