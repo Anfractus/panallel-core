@@ -53,7 +53,7 @@ jobs:
           if [ ! -x "$sshd" ]; then sudo apt-get install -y openssh-server; fi
           "$sshd" -f "$d/sshd_config" -E "$d/sshd.log"
           cat > "$d/ssh_config" <<EOF
-          Host panallel-test
+          Host diptych-test
             HostName 127.0.0.1
             Port 2222
             User $(id -un)
@@ -62,8 +62,8 @@ jobs:
             UserKnownHostsFile $d/known_hosts
             StrictHostKeyChecking accept-new
           EOF
-          ssh -F "$d/ssh_config" -o BatchMode=yes panallel-test uname -sm || { cat "$d/sshd.log"; exit 1; }
-          echo "PANALLEL_CORE_SSH_TEST=$d/ssh_config" >> "$GITHUB_ENV"
+          ssh -F "$d/ssh_config" -o BatchMode=yes diptych-test uname -sm || { cat "$d/sshd.log"; exit 1; }
+          echo "DIPTYCH_CORE_SSH_TEST=$d/ssh_config" >> "$GITHUB_ENV"
       - run: cargo test
       - name: Show the SSH server's log
         if: failure() && runner.os != 'Windows'

@@ -1,12 +1,12 @@
-# panallel-core
+# diptych-core
 
 **Terminals that keep running.**
 
-panallel-core is the terminal engine behind [Panallel](https://github.com/Anfractus/panallel). It runs your shells, programs and coding agents in terminals that outlive the window that opened them. Close the app, restart it, even update the engine itself: your programs keep running, and you pick up exactly where you left off.
+diptych-core is the terminal engine behind [Diptych](https://github.com/Anfractus/diptych). It runs your shells, programs and coding agents in terminals that outlive the window that opened them. Close the app, restart it, even update the engine itself: your programs keep running, and you pick up exactly where you left off.
 
-It draws nothing on its own. Panallel and any other client connect to it through a small local API, so you can build your own tools on top of it too.
+It draws nothing on its own. Diptych and any other client connect to it through a small local API, so you can build your own tools on top of it too.
 
-panallel-core is built by [Anfractus](https://github.com/Anfractus).
+diptych-core is built by [Anfractus](https://github.com/Anfractus).
 
 > **Status:** early preview. Persistent terminals, status reports, terminals that come back after a reboot and terminals on your own servers over SSH work today on Windows, macOS and Linux; files are next. There are no prebuilt releases yet. Star or watch the repository to follow along.
 
@@ -26,24 +26,24 @@ panallel-core is built by [Anfractus](https://github.com/Anfractus).
 ## Command line
 
 ```sh
-panallel-core run                        # open your shell in a terminal that keeps running
-panallel-core run --bg -- npm run dev    # start a program in a background terminal
-panallel-core ls                         # list your terminals
-panallel-core attach <id>                # jump back in (ctrl+] to detach)
-panallel-core read <id> --lines 50       # print the latest output
-panallel-core wait <id> --status done    # wait until the program is done (or ends)
-panallel-core resume <id>                # after a reboot, run the program again
-panallel-core kill <id>                  # end a terminal and its program
-panallel-core server stop                # stop the engine; your programs keep running
+diptych-core run                        # open your shell in a terminal that keeps running
+diptych-core run --bg -- npm run dev    # start a program in a background terminal
+diptych-core ls                         # list your terminals
+diptych-core attach <id>                # jump back in (ctrl+] to detach)
+diptych-core read <id> --lines 50       # print the latest output
+diptych-core wait <id> --status done    # wait until the program is done (or ends)
+diptych-core resume <id>                # after a reboot, run the program again
+diptych-core kill <id>                  # end a terminal and its program
+diptych-core server stop                # stop the engine; your programs keep running
 ```
 
-Close the window, open a new one and run `panallel-core ls`: your terminals are
+Close the window, open a new one and run `diptych-core ls`: your terminals are
 still there, with what each program last reported, such as `working 40%` or
 `blocked (permission)`. The engine starts on its own the first time you need it.
 
 `wait` makes scripts and agents easy to chain: it returns when the program
 reports one of the states you name, or passes on its exit code when it ends.
-Programs started in a terminal find its id in `PANALLEL_CORE_TERMINAL_ID`, so
+Programs started in a terminal find its id in `DIPTYCH_CORE_TERMINAL_ID`, so
 they can start, watch and wait for terminals of their own.
 
 After a reboot your terminals come back with their names and folders. Shells
@@ -57,30 +57,30 @@ Run terminals on your own server or VPS, so your builds and agents keep working
 while your laptop is closed:
 
 ```sh
-panallel-core machine add me@my-vps.example.com --name vps   # once: installs panallel-core there
-panallel-core run --on vps                                   # your shell there, right here
-panallel-core run --on vps --bg -- npm test                  # keep it running there
-panallel-core ls --on vps                                    # every command takes --on
+diptych-core machine add me@my-vps.example.com --name vps   # once: installs diptych-core there
+diptych-core run --on vps                                   # your shell there, right here
+diptych-core run --on vps --bg -- npm test                  # keep it running there
+diptych-core ls --on vps                                    # every command takes --on
 ```
 
-panallel-core uses your system's `ssh`, so your SSH configuration, keys and
+diptych-core uses your system's `ssh`, so your SSH configuration, keys and
 known hosts work as they are. Apps connect in the background, so the server
 needs to accept your SSH key without asking for a password; `machine add` checks
 this and tells you what to do. Servers can run Linux or macOS, on x86_64 or
 arm64.
 
 When the server runs a different system than your computer (from Windows, for
-example), give `machine add` the panallel-core program built for it with
+example), give `machine add` the diptych-core program built for it with
 `--program FILE`, until releases ship one for every system.
 
 ## For developers
 
 Everything the command line does goes through the local API: JSON-RPC 2.0, one
 message per line, with a binary stream for attached terminals. See
-[docs/protocol.md](docs/protocol.md), or run `panallel-core schema` for the JSON
+[docs/protocol.md](docs/protocol.md), or run `diptych-core schema` for the JSON
 Schema of every method.
 
-Apps can also run `panallel-core connect` and talk to the engine over its
+Apps can also run `diptych-core connect` and talk to the engine over its
 standard input and output: it starts the engine when needed and checks that the
 connection is really yours before passing anything through. With `--mux` it
 carries any number of connections at once, so an app needs only one SSH
@@ -115,7 +115,7 @@ Bug reports, ideas and pull requests are welcome. See
 
 Copyright 2026 Anfractus.
 
-panallel-core is open source under the
+diptych-core is open source under the
 [GNU Affero General Public License v3.0](LICENSE) (AGPL-3.0-only).
-"panallel-core", "Panallel" and "Anfractus" are trademarks of Anfractus; see the
+"diptych-core", "Diptych" and "Anfractus" are trademarks of Anfractus; see the
 [trademark policy](TRADEMARKS.md).

@@ -7,11 +7,11 @@ use anyhow::{Context, Result, bail};
 
 use crate::paths::{HOME_ENV, Paths};
 
-/// Starts `panallel-core <args>` in the background, detached from this process.
+/// Starts `diptych-core <args>` in the background, detached from this process.
 ///
 /// On Windows a running program file cannot be replaced, so the background
 /// processes run from a copy in the state folder. Updating or rebuilding
-/// panallel-core then works while they run.
+/// diptych-core then works while they run.
 pub fn spawn_background(paths: &Paths, args: &[&str]) -> Result<()> {
     let exe = runnable_exe(paths)?;
     let mut cmd = Command::new(&exe);
@@ -24,18 +24,18 @@ pub fn spawn_background(paths: &Paths, args: &[&str]) -> Result<()> {
     Ok(())
 }
 
-/// This program, which must be panallel-core itself. Another program using
+/// This program, which must be diptych-core itself. Another program using
 /// the library, such as a test, would otherwise start copies of itself, and
 /// they would start more.
 fn this_program() -> Result<PathBuf> {
-    let exe = std::env::current_exe().context("cannot find the panallel-core program")?;
+    let exe = std::env::current_exe().context("cannot find the diptych-core program")?;
     let name = exe
         .file_stem()
         .map(|s| s.to_string_lossy().to_lowercase())
         .unwrap_or_default();
-    if name != "panallel-core" {
+    if name != "diptych-core" {
         bail!(
-            "{} is not panallel-core and cannot start its server; run `panallel-core server start`",
+            "{} is not diptych-core and cannot start its server; run `diptych-core server start`",
             exe.display()
         );
     }
@@ -67,16 +67,16 @@ fn runnable_exe(paths: &Paths) -> Result<PathBuf> {
         crate::VERSION,
         crate::paths::fnv1a(stamp.as_bytes()) & 0xffff_ffff_ffff
     ));
-    let copy = dir.join("panallel-core.exe");
+    let copy = dir.join("diptych-core.exe");
     if !copy.is_file() {
         std::fs::create_dir_all(&dir)?;
-        let partial = dir.join(format!("panallel-core.{}.partial", std::process::id()));
+        let partial = dir.join(format!("diptych-core.{}.partial", std::process::id()));
         std::fs::copy(&exe, &partial)
-            .with_context(|| format!("cannot copy panallel-core to {}", dir.display()))?;
+            .with_context(|| format!("cannot copy diptych-core to {}", dir.display()))?;
         if let Err(e) = std::fs::rename(&partial, &copy) {
             let _ = std::fs::remove_file(&partial);
             if !copy.is_file() {
-                return Err(e).context("cannot place the panallel-core copy");
+                return Err(e).context("cannot place the diptych-core copy");
             }
         }
         remove_old_copies(&bin, &dir);
@@ -105,9 +105,9 @@ fn remove_old_copies(_bin: &Path, _keep: &Path) {}
 #[cfg(test)]
 mod tests {
     #[test]
-    fn only_panallel_core_starts_the_server() {
+    fn only_diptych_core_starts_the_server() {
         // Tests run from their own program, which must never start copies of itself.
         let err = super::this_program().unwrap_err().to_string();
-        assert!(err.contains("is not panallel-core"), "{err}");
+        assert!(err.contains("is not diptych-core"), "{err}");
     }
 }

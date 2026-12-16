@@ -6,19 +6,19 @@ use std::path::PathBuf;
 use std::process::{Command, Output};
 use std::time::{Duration, Instant};
 
-use panallel_core::client::Client;
-use panallel_core::frame;
-use panallel_core::ipc::BoxStream;
-use panallel_core::mux;
-use panallel_core::paths::Paths;
-use panallel_core::protocol::{
+use diptych_core::client::Client;
+use diptych_core::frame;
+use diptych_core::ipc::BoxStream;
+use diptych_core::mux;
+use diptych_core::paths::Paths;
+use diptych_core::protocol::{
     AttachParams, BlockedKind, Empty, Event, ExitEvent, IdParams, ListParams, ListResult,
     ProgramState, ReadParams, ReadResult, ResizeParams, ResumeParams, RpcError, StartParams,
     TerminalInfo, TerminalStatus, WriteParams, attach, error as code,
 };
 use tokio::io::{BufReader, ReadHalf, WriteHalf};
 
-const EXE: &str = env!("CARGO_BIN_EXE_panallel-core");
+const EXE: &str = env!("CARGO_BIN_EXE_diptych-core");
 const TIMEOUT: Duration = Duration::from_secs(30);
 /// A resume token in the server's own environment, which no program may get.
 const OUTER_TOKEN: &str = "outer-token-not-for-any-program";
@@ -36,7 +36,7 @@ impl Env {
         env
     }
 
-    /// A state folder with no server running yet. Only panallel-core itself
+    /// A state folder with no server running yet. Only diptych-core itself
     /// may start one there, never the test program.
     fn without_server() -> Self {
         let dir = tempfile::tempdir().unwrap();
@@ -47,10 +47,10 @@ impl Env {
     fn cli(&self, args: &[&str]) -> Output {
         Command::new(EXE)
             .args(args)
-            .env("PANALLEL_CORE_HOME", &self.paths.home)
+            .env("DIPTYCH_CORE_HOME", &self.paths.home)
             .env("OSC7577_TOKEN", OUTER_TOKEN)
             // Test machines often run as administrator.
-            .env("PANALLEL_CORE_RESUME_ELEVATED", "1")
+            .env("DIPTYCH_CORE_RESUME_ELEVATED", "1")
             .output()
             .unwrap()
     }
@@ -338,7 +338,7 @@ async fn programs_survive_a_server_crash() {
     };
     assert!(killed.unwrap().status.success());
     let deadline = Instant::now() + TIMEOUT;
-    while panallel_core::client::is_running(&env.paths).await {
+    while diptych_core::client::is_running(&env.paths).await {
         assert!(Instant::now() < deadline, "the server did not die");
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
@@ -477,7 +477,7 @@ async fn errors_are_reported() {
         .call::<_, TerminalInfo>(
             "terminal.start",
             StartParams {
-                argv: Some(vec!["no-such-program-panallel".to_owned()]),
+                argv: Some(vec!["no-such-program-diptych".to_owned()]),
                 ..Default::default()
             },
         )
@@ -508,8 +508,8 @@ async fn stop_all_ends_everything() {
     let out = env.cli(&["server", "stop", "--all"]);
     assert!(out.status.success());
     assert!(String::from_utf8_lossy(&out.stdout).contains("ended 1 terminal"));
-    assert!(!panallel_core::client::is_running(&env.paths).await);
-    assert!(!panallel_core::client::holder_is_running(&env.paths).await);
+    assert!(!diptych_core::client::is_running(&env.paths).await);
+    assert!(!diptych_core::client::holder_is_running(&env.paths).await);
     // Ended on purpose, they do not come back.
     let mut client = env.start_and_connect().await;
     let list: ListResult = client
@@ -622,7 +622,7 @@ async fn terminals_come_back_after_a_restart() {
     let out = env.cli(&["server", "stop", "--all", "--keep"]);
     assert!(out.status.success(), "{out:?}");
     assert!(String::from_utf8_lossy(&out.stdout).contains("come back"));
-    assert!(!panallel_core::client::holder_is_running(&env.paths).await);
+    assert!(!diptych_core::client::holder_is_running(&env.paths).await);
 
     let mut client = env.start_and_connect().await;
     let list: ListResult = client
@@ -819,7 +819,7 @@ async fn wait_returns_on_a_state_or_the_end() {
     // A waiter started first sees the state when it comes.
     let mut waiter = Command::new(EXE)
         .args(["wait", &term.id, "--status", "blocked,done"])
-        .env("PANALLEL_CORE_HOME", &env.paths.home)
+        .env("DIPTYCH_CORE_HOME", &env.paths.home)
         .stdout(std::process::Stdio::piped())
         .spawn()
         .unwrap();
@@ -862,20 +862,20 @@ async fn programs_can_find_their_terminal_and_server() {
     let mut client = env.client().await;
     let term = start(&mut client, None).await;
     wait_for(&mut client, &term.id, "ready").await;
-    write(&mut client, &term.id, "env PANALLEL_CORE_TERMINAL_ID\r").await;
+    write(&mut client, &term.id, "env DIPTYCH_CORE_TERMINAL_ID\r").await;
     wait_for(
         &mut client,
         &term.id,
-        &format!("env PANALLEL_CORE_TERMINAL_ID={}", term.id),
+        &format!("env DIPTYCH_CORE_TERMINAL_ID={}", term.id),
     )
     .await;
-    write(&mut client, &term.id, "env PANALLEL_CORE_HOME\r").await;
-    let screen = wait_for(&mut client, &term.id, "env PANALLEL_CORE_HOME=").await;
+    write(&mut client, &term.id, "env DIPTYCH_CORE_HOME\r").await;
+    let screen = wait_for(&mut client, &term.id, "env DIPTYCH_CORE_HOME=").await;
     // The screen wraps long lines; compare without line breaks.
     let flat: String = screen.split('\n').collect();
     assert!(
         flat.contains(&format!(
-            "env PANALLEL_CORE_HOME={}",
+            "env DIPTYCH_CORE_HOME={}",
             env.paths.home.to_string_lossy()
         )),
         "{screen}"
@@ -905,7 +905,7 @@ fn connect_relays_standard_input_and_output() {
     let env = Env::new();
     let mut child = Command::new(EXE)
         .arg("connect")
-        .env("PANALLEL_CORE_HOME", &env.paths.home)
+        .env("DIPTYCH_CORE_HOME", &env.paths.home)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -936,7 +936,7 @@ fn connect_without_start_reports_a_stopped_server() {
     let dir = tempfile::tempdir().unwrap();
     let out = Command::new(EXE)
         .args(["connect", "--no-start"])
-        .env("PANALLEL_CORE_HOME", dir.path().join("home"))
+        .env("DIPTYCH_CORE_HOME", dir.path().join("home"))
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(3));
@@ -944,9 +944,9 @@ fn connect_without_start_reports_a_stopped_server() {
 }
 
 /// Set for the copy of this test program that runs `relay`.
-const RELAY_ENV: &str = "PANALLEL_CORE_TEST_RELAY";
+const RELAY_ENV: &str = "DIPTYCH_CORE_TEST_RELAY";
 
-/// Stands between a test and `panallel-core connect`, as an app relaying the
+/// Stands between a test and `diptych-core connect`, as an app relaying the
 /// connection does: it starts `connect` with pipes of its own and copies bytes
 /// both ways. Its own standard input and output stay inheritable, so on
 /// Windows every program it starts gets them too.
@@ -1000,7 +1000,7 @@ fn a_server_started_through_a_relay_keeps_none_of_its_pipes() {
         .args(["relay", "--exact", "--ignored", "--nocapture"])
         .args(["--test-threads=1", "--quiet"])
         .env(RELAY_ENV, "1")
-        .env("PANALLEL_CORE_HOME", &env.paths.home)
+        .env("DIPTYCH_CORE_HOME", &env.paths.home)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -1077,7 +1077,7 @@ impl Mux {
 
         let mut child = Command::new(EXE)
             .args(["connect", "--mux"])
-            .env("PANALLEL_CORE_HOME", &env.paths.home)
+            .env("DIPTYCH_CORE_HOME", &env.paths.home)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()

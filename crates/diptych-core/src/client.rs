@@ -20,7 +20,7 @@ pub struct NotRunning;
 
 impl std::fmt::Display for NotRunning {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("the panallel-core server is not running")
+        f.write_str("the diptych-core server is not running")
     }
 }
 
@@ -50,14 +50,14 @@ impl Client {
             .call(
                 "hello",
                 HelloParams {
-                    client: Some("panallel-core".to_owned()),
+                    client: Some("diptych-core".to_owned()),
                 },
             )
             .await?;
         if hello.protocol != PROTOCOL {
             bail!(
                 "the running server ({}) speaks protocol {}, this program speaks {PROTOCOL}; \
-                 restart it with `panallel-core server stop`",
+                 restart it with `diptych-core server stop`",
                 hello.version,
                 hello.protocol
             );
@@ -137,7 +137,7 @@ pub async fn open(paths: &Paths, autostart: bool) -> Result<BoxStream> {
         Ok(stream) => Ok(stream),
         Err(e) if ipc::is_not_running(&e) && autostart => start_server(paths).await,
         Err(e) if ipc::is_not_running(&e) => Err(NotRunning.into()),
-        Err(e) => Err(e).context("cannot reach the panallel-core server"),
+        Err(e) => Err(e).context("cannot reach the diptych-core server"),
     }
 }
 
@@ -165,7 +165,7 @@ async fn start_server(paths: &Paths) -> Result<BoxStream> {
                 "the server did not start; see the logs in {}",
                 paths.logs().display()
             ),
-            Err(e) => return Err(e).context("cannot reach the panallel-core server"),
+            Err(e) => return Err(e).context("cannot reach the diptych-core server"),
         }
     }
 }

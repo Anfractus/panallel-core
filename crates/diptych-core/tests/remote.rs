@@ -1,8 +1,8 @@
 //! Machines reached over SSH, end to end.
 //!
-//! Runs when `PANALLEL_CORE_SSH_TEST` names an SSH configuration file with a
-//! host `panallel-test` that reaches this computer without asking anything, as
-//! CI sets up. The "other machine" is then this computer, with panallel-core
+//! Runs when `DIPTYCH_CORE_SSH_TEST` names an SSH configuration file with a
+//! host `diptych-test` that reaches this computer without asking anything, as
+//! CI sets up. The "other machine" is then this computer, with diptych-core
 //! installed and running in a folder of its own.
 
 #![cfg(unix)]
@@ -13,9 +13,9 @@ use std::path::Path;
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
-use panallel_core::mux;
+use diptych_core::mux;
 
-const BIN: &str = env!("CARGO_BIN_EXE_panallel-core");
+const BIN: &str = env!("CARGO_BIN_EXE_diptych-core");
 
 struct Setup {
     config: String,
@@ -25,7 +25,7 @@ struct Setup {
 
 impl Setup {
     fn new() -> Option<Self> {
-        let config = std::env::var("PANALLEL_CORE_SSH_TEST")
+        let config = std::env::var("DIPTYCH_CORE_SSH_TEST")
             .ok()
             .filter(|c| !c.is_empty())?;
         Some(Self {
@@ -38,9 +38,9 @@ impl Setup {
     fn command(&self, args: &[&str]) -> Command {
         let mut cmd = Command::new(BIN);
         cmd.args(args)
-            .env("PANALLEL_CORE_HOME", self.local.path())
-            .env("PANALLEL_CORE_SSH_CONFIG", &self.config)
-            .env_remove("PANALLEL_CORE_SSH");
+            .env("DIPTYCH_CORE_HOME", self.local.path())
+            .env("DIPTYCH_CORE_SSH_CONFIG", &self.config)
+            .env_remove("DIPTYCH_CORE_SSH");
         cmd
     }
 
@@ -69,7 +69,7 @@ impl Drop for Setup {
     fn drop(&mut self) {
         let _ = Command::new(BIN)
             .args(["server", "stop", "--all"])
-            .env("PANALLEL_CORE_HOME", Path::new(self.folder()).join("state"))
+            .env("DIPTYCH_CORE_HOME", Path::new(self.folder()).join("state"))
             .stdin(Stdio::null())
             .output();
     }
@@ -89,14 +89,14 @@ fn until(what: &str, mut check: impl FnMut() -> bool) {
 #[test]
 fn machines_run_terminals_over_ssh() {
     let Some(s) = Setup::new() else {
-        eprintln!("skipped: set PANALLEL_CORE_SSH_TEST to run it");
+        eprintln!("skipped: set DIPTYCH_CORE_SSH_TEST to run it");
         return;
     };
     let folder = s.folder().to_owned();
     let add = [
         "machine",
         "add",
-        "panallel-test",
+        "diptych-test",
         "--name",
         "box",
         "--folder",

@@ -3,7 +3,7 @@
 Version 1.0
 
 Thank you for your interest in contributing to projects run by Anfractus
-("Anfractus", "we" or "us"), such as Panallel and panallel-core. This
+("Anfractus", "we" or "us"), such as Diptych and diptych-core. This
 Contributor License Agreement ("Agreement") sets out the rights you give
 Anfractus in your contributions. You keep the copyright in your work; this
 Agreement lets Anfractus use it in its projects, including under licenses other

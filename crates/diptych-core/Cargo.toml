@@ -1,6 +1,6 @@
 [package]
-name = "panallel-core"
-description = "Terminals that keep running: the terminal engine behind Panallel"
+name = "diptych-core"
+description = "Terminals that keep running: the terminal engine behind Diptych"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,11 +9,11 @@ repository.workspace = true
 license.workspace = true
 
 [[bin]]
-name = "panallel-core"
+name = "diptych-core"
 path = "src/main.rs"
 
 [lib]
-name = "panallel_core"
+name = "diptych_core"
 path = "src/lib.rs"
 
 [dependencies]

@@ -1,4 +1,4 @@
-//! panallel-core: terminals that keep running after the window that opened them closes.
+//! diptych-core: terminals that keep running after the window that opened them closes.
 //!
 //! One binary plays three roles:
 //!

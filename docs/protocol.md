@@ -1,33 +1,33 @@
-# panallel-core API
+# diptych-core API
 
-Clients talk to panallel-core through a local connection that only the user who
+Clients talk to diptych-core through a local connection that only the user who
 started it can open. This document describes protocol generation **1**.
-`panallel-core schema` prints the JSON Schema of every method, generated from the
+`diptych-core schema` prints the JSON Schema of every method, generated from the
 same code the server runs.
 
 ## Connecting
 
 | System  | Endpoint |
 | ------- | -------- |
-| Windows | Named pipe `\\.\pipe\panallel-core-<user>-<hash>-server` |
+| Windows | Named pipe `\\.\pipe\diptych-core-<user>-<hash>-server` |
 | macOS, Linux | Unix socket `<state folder>/server.sock` |
 
-The state folder is `%LOCALAPPDATA%\panallel-core` on Windows and
-`$XDG_STATE_HOME/panallel-core` (or `~/.local/state/panallel-core`) elsewhere.
-`PANALLEL_CORE_HOME` overrides it; the pipe name's hash is derived from the state
+The state folder is `%LOCALAPPDATA%\diptych-core` on Windows and
+`$XDG_STATE_HOME/diptych-core` (or `~/.local/state/diptych-core`) elsewhere.
+`DIPTYCH_CORE_HOME` overrides it; the pipe name's hash is derived from the state
 folder, so every state folder has its own server.
 
 On Windows the pipe admits only the current user and the system, and clients
 should check that the process serving the pipe runs as the current user before
 sending anything. On Unix the socket lives in a folder only the user can enter.
 
-If nothing is listening, start the server with `panallel-core server start` (the
+If nothing is listening, start the server with `diptych-core server start` (the
 command line does this on its own when needed).
 
 ### Through the command line
 
 Clients that cannot make the Windows check themselves can run
-`panallel-core connect`. It starts the server when needed, connects and checks
+`diptych-core connect`. It starts the server when needed, connects and checks
 it, then passes bytes unchanged between its standard input and output and the
 server: everything below works the same through it. It exits when either side
 closes, so keep its standard input open while waiting for answers. With
@@ -36,7 +36,7 @@ running.
 
 ### Several connections at once
 
-`panallel-core connect --mux` carries any number of connections over one
+`diptych-core connect --mux` carries any number of connections over one
 standard input and output. Each connection, called a stream here, works
 exactly like one made with `connect`. An app that reaches another machine
 this way needs only one SSH connection to it, however many terminals it
@@ -51,43 +51,43 @@ shows. Both directions carry frames:
 
 | Kind | Name | Direction | Payload |
 | ---- | ---- | --------- | ------- |
-| 1 | OPEN | app to panallel-core | JSON: `{"start": true}` also starts the server when it is not running |
+| 1 | OPEN | app to diptych-core | JSON: `{"start": true}` also starts the server when it is not running |
 | 2 | DATA | both | bytes of the stream, unchanged |
 | 3 | CLOSE | both | from the app: empty, and ends the stream |
 
 The app picks the number of each new stream and never uses one twice. It may
 send DATA right after OPEN: what arrives before the server answers waits for
-it. panallel-core sends CLOSE once for every stream it was asked to open, when
+it. diptych-core sends CLOSE once for every stream it was asked to open, when
 the stream ends for any reason, including the app closing it. When the stream
 could not be opened, the payload says why: `{"error": "not-running", "message":
 "..."}` when the server is not running and `start` was not set, or `"error":
 "failed"` otherwise. Frames of other kinds are skipped. Closing standard input
 ends every stream.
 
-Versions of panallel-core from before `--mux` exit with code 2 and name the
+Versions of diptych-core from before `--mux` exit with code 2 and name the
 option on standard error; apps can fall back to one `connect` per connection.
 
 ### On other machines
 
-`panallel-core connect --on <machine>` connects to the server on another
+`diptych-core connect --on <machine>` connects to the server on another
 machine the same way, through SSH: the API, attaching and events work exactly
 as they do here, and the terminals run on that machine. Exit codes pass
-through, so 3 still means the server there is not running. `panallel-core
+through, so 3 still means the server there is not running. `diptych-core
 machine ls --json` lists the machines:
 
 ```json
-[{"name": "vps", "destination": "me@vps.example.com", "system": {"os": "linux", "arch": "x86_64"}, "program": ".local/share/panallel-core/programs/1f3a9c0b7e42/panallel-core", "version": "0.1.0"}]
+[{"name": "vps", "destination": "me@vps.example.com", "system": {"os": "linux", "arch": "x86_64"}, "program": ".local/share/diptych-core/programs/1f3a9c0b7e42/diptych-core", "version": "0.1.0"}]
 ```
 
-panallel-core runs the system's `ssh` program, so the user's SSH
+diptych-core runs the system's `ssh` program, so the user's SSH
 configuration, keys, agent and known hosts apply. It never turns off host key
 checks, and it never lets SSH ask anything while connecting for an app: the
-machine must accept the user's key. `PANALLEL_CORE_SSH` names another `ssh`
-program, and `PANALLEL_CORE_SSH_CONFIG` an SSH configuration file to use
+machine must accept the user's key. `DIPTYCH_CORE_SSH` names another `ssh`
+program, and `DIPTYCH_CORE_SSH_CONFIG` an SSH configuration file to use
 instead of the user's own.
 
-`panallel-core machine add` installs panallel-core on the machine, in
-`~/.local/share/panallel-core/programs/`, and its state folder there is the
+`diptych-core machine add` installs diptych-core on the machine, in
+`~/.local/share/diptych-core/programs/`, and its state folder there is the
 usual one. Machines run Linux or macOS, on x86_64 or arm64.
 
 ## Messages
@@ -300,7 +300,7 @@ request. The server:
   seconds after the process that asked ends;
 - never passes on a token from its own environment, removes the reports from
   the output sent to clients, and does not accept any when it runs with
-  administrator rights (set `PANALLEL_CORE_RESUME_ELEVATED=1` to allow it).
+  administrator rights (set `DIPTYCH_CORE_RESUME_ELEVATED=1` to allow it).
 
 On Windows only program files (`.exe`, `.com`) run again: a batch file would
 have its arguments read by the command interpreter.
@@ -316,8 +316,8 @@ Every program started in a terminal gets these environment variables:
 | -------- | ----- |
 | `TERM` | `xterm-256color` |
 | `COLORTERM` | `truecolor` |
-| `PANALLEL_CORE_TERMINAL_ID` | The terminal's id |
-| `PANALLEL_CORE_HOME` | The state folder of the server that runs it, so `panallel-core` commands run inside reach the same server |
+| `DIPTYCH_CORE_TERMINAL_ID` | The terminal's id |
+| `DIPTYCH_CORE_HOME` | The state folder of the server that runs it, so `diptych-core` commands run inside reach the same server |
 | `OSC7577_TOKEN` | The terminal's resume token, for the first program only (see [Asking to run again](#asking-to-run-again)) |
 
 ## Errors

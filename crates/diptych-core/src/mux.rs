@@ -1,5 +1,5 @@
 //! Several connections to the server over one standard input and output:
-//! `panallel-core connect --mux`. An app that reaches a machine through SSH
+//! `diptych-core connect --mux`. An app that reaches a machine through SSH
 //! opens one SSH connection to it and carries all its server connections over
 //! that one.
 //!

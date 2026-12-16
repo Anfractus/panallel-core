@@ -1,4 +1,4 @@
-//! panallel-core: runs programs in terminals that keep running after the window that opened them closes.
+//! diptych-core: runs programs in terminals that keep running after the window that opened them closes.
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, IsTerminal, Write};
@@ -8,30 +8,30 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
-use panallel_core::client::{self, Client, NotRunning};
-use panallel_core::frame;
-use panallel_core::ipc::BoxStream;
-use panallel_core::machines::{self, Machine, Os, Session, System};
-use panallel_core::paths::Paths;
-use panallel_core::platform::{self, InputReader, RESET_MODES, RawTerminal};
-use panallel_core::protocol::{
+use diptych_core::client::{self, Client, NotRunning};
+use diptych_core::frame;
+use diptych_core::ipc::BoxStream;
+use diptych_core::machines::{self, Machine, Os, Session, System};
+use diptych_core::paths::Paths;
+use diptych_core::platform::{self, InputReader, RESET_MODES, RawTerminal};
+use diptych_core::protocol::{
     AttachParams, Empty, Event, ExitEvent, IdParams, ListParams, ListResult, ProgramState,
     ProgramStatus, ReadFormat, ReadParams, ReadResult, ResumeParams, StartParams, StopParams,
     TerminalInfo, TerminalStatus, attach,
 };
-use panallel_core::resume;
+use diptych_core::resume;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
 
 #[derive(Parser)]
 #[command(
-    name = "panallel-core",
+    name = "diptych-core",
     version,
     about = "Terminals that keep running",
     propagate_version = true
 )]
 struct Cli {
-    /// Run the command on another machine (see `panallel-core machine`)
+    /// Run the command on another machine (see `diptych-core machine`)
     #[arg(long, global = true, value_name = "MACHINE")]
     on: Option<String>,
     #[command(subcommand)]
@@ -135,7 +135,7 @@ enum Command {
 
 #[derive(Subcommand)]
 enum MachineAction {
-    /// Add a machine you reach over SSH, and install panallel-core on it
+    /// Add a machine you reach over SSH, and install diptych-core on it
     Add {
         /// What ssh connects to: host, user@host, or a host from your SSH configuration
         destination: String,
@@ -145,11 +145,11 @@ enum MachineAction {
         /// The SSH port, when it is not the usual one or set in your SSH configuration
         #[arg(long)]
         port: Option<u16>,
-        /// The panallel-core program to install there, when the machine runs
+        /// The diptych-core program to install there, when the machine runs
         /// another system than this one
         #[arg(long, value_name = "FILE")]
         program: Option<PathBuf>,
-        /// panallel-core's folder there, for its program and state
+        /// diptych-core's folder there, for its program and state
         #[arg(long, hide = true, value_name = "FOLDER")]
         folder: Option<String>,
     },
@@ -159,10 +159,10 @@ enum MachineAction {
         #[arg(long)]
         json: bool,
     },
-    /// Install this version of panallel-core on a machine again
+    /// Install this version of diptych-core on a machine again
     Update {
         name: String,
-        /// The panallel-core program to install there
+        /// The diptych-core program to install there
         #[arg(long, value_name = "FILE")]
         program: Option<PathBuf>,
     },
@@ -195,7 +195,7 @@ fn main() {
     let code = match run(cli) {
         Ok(code) => code,
         Err(e) => {
-            eprintln!("panallel-core: {e:#}");
+            eprintln!("diptych-core: {e:#}");
             1
         }
     };
@@ -210,20 +210,20 @@ fn run(cli: Cli) -> Result<i32> {
     match cli.command {
         Command::Machine { action } => machine_command(&paths, action),
         Command::Remote { args } => run_remote(&args),
-        Command::Holder => panallel_core::holder::run(&paths).map(|()| 0),
+        Command::Holder => diptych_core::holder::run(&paths).map(|()| 0),
         Command::Server {
             action: ServerAction::Run,
-        } => panallel_core::server::run(&paths).map(|()| 0),
+        } => diptych_core::server::run(&paths).map(|()| 0),
         Command::TestProgram => test_program(),
         Command::Connect { no_start, mux } => {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()?;
             // Terminals waiting to come back are reason enough to start.
-            let start = !no_start || panallel_core::restore::any(&paths);
+            let start = !no_start || diptych_core::restore::any(&paths);
             let code = if mux {
                 runtime
-                    .block_on(panallel_core::mux::serve(&paths))
+                    .block_on(diptych_core::mux::serve(&paths))
                     .map(|()| 0)
             } else {
                 runtime.block_on(connect_stdio(&paths, start))
@@ -233,7 +233,7 @@ fn run(cli: Cli) -> Result<i32> {
             code
         }
         Command::Schema => {
-            let schema = panallel_core::protocol::schema();
+            let schema = diptych_core::protocol::schema();
             println!("{}", serde_json::to_string_pretty(&schema)?);
             Ok(0)
         }
@@ -338,7 +338,7 @@ async fn client_command(paths: &Paths, command: Command) -> Result<i32> {
                 Some(again) => println!("Terminal {id} runs {} again.", command_text(&again.argv)),
                 None => println!("Terminal {id} runs your shell."),
             }
-            println!("`panallel-core attach {id}` to see it.");
+            println!("`diptych-core attach {id}` to see it.");
             Ok(0)
         }
         Command::Wait {
@@ -355,7 +355,7 @@ async fn client_command(paths: &Paths, command: Command) -> Result<i32> {
                         Ok(waited) => waited?,
                         Err(_) => {
                             eprintln!(
-                                "panallel-core: terminal {id} is still running after {seconds}s"
+                                "diptych-core: terminal {id} is still running after {seconds}s"
                             );
                             return Ok(124);
                         }
@@ -390,7 +390,7 @@ async fn client_command(paths: &Paths, command: Command) -> Result<i32> {
 }
 
 /// Runs the command on another machine: the same command line, passed to
-/// panallel-core there through SSH. Its output and exit code come back as they are.
+/// diptych-core there through SSH. Its output and exit code come back as they are.
 fn forward(paths: &Paths, name: &str, command: &Command) -> Result<i32> {
     let session = match command {
         Command::Connect { .. } => Session::Background,
@@ -450,7 +450,7 @@ fn args_without_on() -> Result<Vec<String>> {
 /// Runs a command passed on from another machine.
 fn run_remote(encoded: &str) -> Result<i32> {
     let args = machines::decode_args(encoded)?;
-    let cli = match Cli::try_parse_from(std::iter::once("panallel-core".to_owned()).chain(args)) {
+    let cli = match Cli::try_parse_from(std::iter::once("diptych-core".to_owned()).chain(args)) {
         Ok(cli) => cli,
         Err(e) => {
             let _ = e.print();
@@ -492,7 +492,7 @@ fn machine_command(paths: &Paths, action: MachineAction) -> Result<i32> {
             let mut list = machines::load(paths)?;
             if list.iter().any(|m| m.name == name) {
                 bail!(
-                    "{name} is already added; `panallel-core machine update {name}` installs panallel-core there again"
+                    "{name} is already added; `diptych-core machine update {name}` installs diptych-core there again"
                 );
             }
             let system = reach(&destination, port)?;
@@ -510,11 +510,11 @@ fn machine_command(paths: &Paths, action: MachineAction) -> Result<i32> {
             list.push(machine.clone());
             machines::save(paths, &list)?;
             println!(
-                "Added {} ({}, panallel-core {}).",
+                "Added {} ({}, diptych-core {}).",
                 machine.name, machine.system, machine.version
             );
             println!(
-                "`panallel-core run --on {}` opens a terminal there.",
+                "`diptych-core run --on {}` opens a terminal there.",
                 machine.name
             );
             Ok(0)
@@ -524,7 +524,7 @@ fn machine_command(paths: &Paths, action: MachineAction) -> Result<i32> {
             if json {
                 println!("{}", serde_json::to_string_pretty(&list)?);
             } else if list.is_empty() {
-                println!("No machines yet. `panallel-core machine add user@host` adds one.");
+                println!("No machines yet. `diptych-core machine add user@host` adds one.");
             } else {
                 let rows: Vec<[String; 4]> = list
                     .iter()
@@ -554,7 +554,7 @@ fn machine_command(paths: &Paths, action: MachineAction) -> Result<i32> {
             let version = machine.version.clone();
             machines::save(paths, &list)?;
             println!(
-                "panallel-core {version} is installed on {name}. Terminals already running there keep the version that started them until `panallel-core server stop --on {name}`."
+                "diptych-core {version} is installed on {name}. Terminals already running there keep the version that started them until `diptych-core server stop --on {name}`."
             );
             Ok(0)
         }
@@ -594,7 +594,7 @@ fn reach(destination: &str, port: Option<u16>) -> Result<System> {
         out = probe(Session::Background)?;
         if out.status.code() == Some(255) {
             bail!(
-                "SSH asks for a password to reach {destination}, and panallel-core connects in the background, where nobody can answer. Set up an SSH key for it (for example with `ssh-copy-id {destination}`) and try again."
+                "SSH asks for a password to reach {destination}, and diptych-core connects in the background, where nobody can answer. Set up an SSH key for it (for example with `ssh-copy-id {destination}`) and try again."
             );
         }
     }
@@ -608,13 +608,13 @@ fn reach(destination: &str, port: Option<u16>) -> Result<System> {
     let text = String::from_utf8_lossy(&out.stdout);
     System::from_uname(&text).with_context(|| {
         format!(
-            "{destination} runs {}; panallel-core runs on Linux and macOS, on x86_64 and arm64",
+            "{destination} runs {}; diptych-core runs on Linux and macOS, on x86_64 and arm64",
             text.trim()
         )
     })
 }
 
-/// Installs panallel-core on the machine unless the same program is there already.
+/// Installs diptych-core on the machine unless the same program is there already.
 fn install(machine: &mut Machine, program: Option<&Path>) -> Result<()> {
     let file = match program {
         Some(file) => file.to_owned(),
@@ -622,7 +622,7 @@ fn install(machine: &mut Machine, program: Option<&Path>) -> Result<()> {
             std::env::current_exe().context("cannot find this program")?
         }
         None => bail!(
-            "{} runs {}, and this is panallel-core for {} {}. Give panallel-core for {} with --program FILE.",
+            "{} runs {}, and this is diptych-core for {} {}. Give diptych-core for {} with --program FILE.",
             machine.name,
             machine.system,
             std::env::consts::OS,
@@ -636,14 +636,14 @@ fn install(machine: &mut Machine, program: Option<&Path>) -> Result<()> {
         Some(version) => version,
         None => {
             eprintln!(
-                "Installing panallel-core on {} ({} MB)...",
+                "Installing diptych-core on {} ({} MB)...",
                 machine.name,
                 content.len().div_ceil(1_000_000)
             );
             upload(machine, &path, &content)?;
             remote_version(machine, &path)?.with_context(|| {
                 format!(
-                    "panallel-core was installed on {} but does not start there",
+                    "diptych-core was installed on {} but does not start there",
                     machine.name
                 )
             })?
@@ -679,9 +679,9 @@ fn remote_version(machine: &Machine, program: &str) -> Result<Option<String>> {
         .collect();
     match lines.as_slice() {
         [line] => Ok(machines::read_version(line)),
-        // Anything printed before panallel-core answers would garble what apps read.
+        // Anything printed before diptych-core answers would garble what apps read.
         [.., last] if machines::read_version(last).is_some() => bail!(
-            "your shell on {} prints text when it starts; remove that output (for example from ~/.bashrc), or apps cannot talk to panallel-core there",
+            "your shell on {} prints text when it starts; remove that output (for example from ~/.bashrc), or apps cannot talk to diptych-core there",
             machine.name
         ),
         _ => Ok(None),
@@ -706,7 +706,7 @@ fn upload(machine: &Machine, program: &str, content: &[u8]) -> Result<()> {
     let out = child.wait_with_output().context("cannot run ssh")?;
     if written.is_err() || !out.status.success() {
         let why = String::from_utf8_lossy(&out.stderr).trim().to_owned();
-        bail!("cannot install panallel-core on {}: {why}", machine.name);
+        bail!("cannot install diptych-core on {}: {why}", machine.name);
     }
     Ok(())
 }
@@ -844,7 +844,7 @@ async fn connect_stdio(paths: &Paths, autostart: bool) -> Result<i32> {
     let stream = match client::open(paths, autostart).await {
         Ok(stream) => stream,
         Err(e) if e.is::<NotRunning>() => {
-            eprintln!("panallel-core: {e}");
+            eprintln!("diptych-core: {e}");
             return Ok(3);
         }
         Err(e) => return Err(e),
@@ -1034,7 +1034,7 @@ fn is_hiding(c: char) -> bool {
 
 fn print_table(terminals: &[TerminalInfo]) {
     if terminals.is_empty() {
-        println!("No terminals. Start one with `panallel-core run`.");
+        println!("No terminals. Start one with `diptych-core run`.");
         return;
     }
     let rows: Vec<[String; 5]> = terminals
@@ -1097,7 +1097,7 @@ enum Outcome {
     Lost,
 }
 
-/// Attaches this terminal to a panallel-core terminal until detach or exit.
+/// Attaches this terminal to a diptych-core terminal until detach or exit.
 async fn attach_session(
     paths: &Paths,
     mut client: Client,
@@ -1131,7 +1131,7 @@ async fn attach_session(
             .unwrap_or_default();
         eprintln!(
             "Terminal {id} came back after a restart and waits to run {what} again.\n\
-             `panallel-core resume {id}` runs it; `panallel-core resume {id} --shell` starts your shell instead."
+             `diptych-core resume {id}` runs it; `diptych-core resume {id} --shell` starts your shell instead."
         );
         return Ok(0);
     }
@@ -1144,7 +1144,7 @@ async fn attach_session(
     drop(raw);
     match outcome? {
         Outcome::Detached => {
-            eprintln!("\n[detached from terminal {id}; `panallel-core attach {id}` to return]");
+            eprintln!("\n[detached from terminal {id}; `diptych-core attach {id}` to return]");
             Ok(0)
         }
         Outcome::Exited(exit_code) => {

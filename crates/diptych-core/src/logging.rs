@@ -11,7 +11,7 @@ use tracing_subscriber::EnvFilter;
 use crate::paths::Paths;
 
 /// Sets the log level, for example `debug`.
-pub const LOG_ENV: &str = "PANALLEL_CORE_LOG";
+pub const LOG_ENV: &str = "DIPTYCH_CORE_LOG";
 
 const MAX_LOG_BYTES: u64 = 4 << 20;
 

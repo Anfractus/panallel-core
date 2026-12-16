@@ -1,9 +1,9 @@
 //! Your other machines, reached over SSH.
 //!
-//! panallel-core runs on every machine and keeps that machine's terminals
+//! diptych-core runs on every machine and keeps that machine's terminals
 //! there, so they keep running while this computer is off. This machine only
 //! remembers how to reach the others (`machines.json` in the state folder),
-//! installs panallel-core on them, and passes commands to it through the
+//! installs diptych-core on them, and passes commands to it through the
 //! system's `ssh` program. The user's SSH configuration, keys, agent and known
 //! hosts apply as they are; host keys are always checked.
 //!
@@ -23,14 +23,14 @@ use sha2::{Digest, Sha256};
 use crate::paths::{HOME_ENV, Paths};
 
 /// The `ssh` program to use, instead of the first one on `PATH`.
-pub const SSH_ENV: &str = "PANALLEL_CORE_SSH";
+pub const SSH_ENV: &str = "DIPTYCH_CORE_SSH";
 /// An SSH configuration file to use instead of the user's own.
-pub const SSH_CONFIG_ENV: &str = "PANALLEL_CORE_SSH_CONFIG";
+pub const SSH_CONFIG_ENV: &str = "DIPTYCH_CORE_SSH_CONFIG";
 
 const FILE: &str = "machines.json";
 const VERSION: u32 = 1;
-/// Where panallel-core lives on another machine, from its user's home folder.
-const DEFAULT_FOLDER: &str = ".local/share/panallel-core";
+/// Where diptych-core lives on another machine, from its user's home folder.
+const DEFAULT_FOLDER: &str = ".local/share/diptych-core";
 /// A name that will stand for this machine.
 const RESERVED: &[&str] = &["local"];
 
@@ -42,8 +42,8 @@ pub struct Machine {
     pub destination: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub port: Option<u16>,
-    /// panallel-core's folder on the machine, for its programs and state. By
-    /// default programs go in `~/.local/share/panallel-core` and the state in
+    /// diptych-core's folder on the machine, for its programs and state. By
+    /// default programs go in `~/.local/share/diptych-core` and the state in
     /// the usual place.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub folder: Option<String>,
@@ -53,7 +53,7 @@ pub struct Machine {
     pub version: String,
 }
 
-/// An operating system and processor that panallel-core runs on.
+/// An operating system and processor that diptych-core runs on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct System {
     pub os: Os,
@@ -176,7 +176,7 @@ fn macho_cpus(program: &[u8]) -> Vec<u32> {
 }
 
 impl Machine {
-    /// panallel-core's folder on the machine, from its home folder unless absolute.
+    /// diptych-core's folder on the machine, from its home folder unless absolute.
     fn folder(&self) -> &str {
         self.folder.as_deref().unwrap_or(DEFAULT_FOLDER)
     }
@@ -184,7 +184,7 @@ impl Machine {
     /// Where a program with this content is installed.
     pub fn program_for(&self, content: &[u8]) -> String {
         format!(
-            "{}/programs/{}/panallel-core",
+            "{}/programs/{}/diptych-core",
             self.folder(),
             short_hash(content)
         )
@@ -227,9 +227,9 @@ pub fn ends_programs_at_logout(answer: &str) -> bool {
     lines.contains(&"no") && lines.contains(&"b true")
 }
 
-/// The version in `panallel-core --version` output.
+/// The version in `diptych-core --version` output.
 pub fn read_version(output: &str) -> Option<String> {
-    let version = output.trim().strip_prefix("panallel-core ")?;
+    let version = output.trim().strip_prefix("diptych-core ")?;
     (!version.is_empty()
         && version
             .chars()
@@ -343,7 +343,7 @@ pub fn load(paths: &Paths) -> Result<Vec<Machine>> {
     let machines = match serde_json::from_slice::<MachinesFile>(&bytes) {
         Ok(saved) if saved.version == VERSION => saved.machines,
         Ok(_) => bail!(
-            "{} was written by another version of panallel-core",
+            "{} was written by another version of diptych-core",
             file.display()
         ),
         Err(_) => bail!("{} cannot be read; fix or remove it", file.display()),
@@ -402,7 +402,7 @@ pub fn find(paths: &Paths, name: &str) -> Result<Machine> {
         .into_iter()
         .find(|m| m.name == name)
         .with_context(|| {
-            format!("no machine is named {name}; `panallel-core machine ls` lists them")
+            format!("no machine is named {name}; `diptych-core machine ls` lists them")
         })
 }
 
@@ -460,7 +460,7 @@ pub fn ssh(
     Ok(cmd)
 }
 
-/// The `ssh` program: from `PANALLEL_CORE_SSH`, or the first on `PATH`.
+/// The `ssh` program: from `DIPTYCH_CORE_SSH`, or the first on `PATH`.
 /// Only absolute `PATH` entries are searched, so a copy in the current folder never runs.
 pub fn ssh_program() -> Result<PathBuf> {
     if let Some(program) = std::env::var_os(SSH_ENV).filter(|p| !p.is_empty()) {
@@ -505,7 +505,7 @@ mod tests {
                 os: Os::Linux,
                 arch: Arch::X86_64,
             },
-            program: ".local/share/panallel-core/programs/0123456789ab/panallel-core".into(),
+            program: ".local/share/diptych-core/programs/0123456789ab/diptych-core".into(),
             version: "0.1.0".into(),
         }
     }
@@ -563,19 +563,19 @@ mod tests {
         let args: Vec<String> = ["run", "--", "echo", "it's $(rm -rf ~) `x` \"y\" \\z", "a b"]
             .map(str::to_owned)
             .into();
-        for m in [machine(None), machine(Some("/srv/panallel"))] {
+        for m in [machine(None), machine(Some("/srv/diptych"))] {
             let command = m.command(&args);
             assert!(plain(&command), "{command}");
             let encoded = command.rsplit(' ').next().unwrap();
             assert_eq!(decode_args(encoded).unwrap(), args);
         }
         assert!(
-            machine(Some("/srv/panallel"))
+            machine(Some("/srv/diptych"))
                 .command(&args)
-                .starts_with("env PANALLEL_CORE_HOME=/srv/panallel/state ")
+                .starts_with("env DIPTYCH_CORE_HOME=/srv/diptych/state ")
         );
         let program = machine(None).program_for(b"content");
-        assert!(program.starts_with(".local/share/panallel-core/programs/"));
+        assert!(program.starts_with(".local/share/diptych-core/programs/"));
         assert!(plain(&version_command(&program)));
         let install = install_command(&program);
         assert!(install.starts_with("sh -c '") && install.ends_with('\''));
@@ -613,7 +613,7 @@ mod tests {
         ] {
             assert!(check_destination(bad).is_err(), "{bad:?}");
         }
-        check_folder("/srv/panallel-core").unwrap();
+        check_folder("/srv/diptych-core").unwrap();
         for bad in ["relative", "/a/../b", "/a b", "/a'b", "/$HOME"] {
             assert!(check_folder(bad).is_err(), "{bad}");
         }
@@ -626,11 +626,11 @@ mod tests {
     #[test]
     fn versions_and_logout_settings_are_read() {
         assert_eq!(
-            read_version("panallel-core 0.1.0\n").as_deref(),
+            read_version("diptych-core 0.1.0\n").as_deref(),
             Some("0.1.0")
         );
         assert_eq!(read_version("bash: not found"), None);
-        assert_eq!(read_version("panallel-core 1.0; rm"), None);
+        assert_eq!(read_version("diptych-core 1.0; rm"), None);
         assert!(ends_programs_at_logout("no\nb true\n"));
         assert!(!ends_programs_at_logout("yes\nb true\n"));
         assert!(!ends_programs_at_logout("no\nb false\n"));

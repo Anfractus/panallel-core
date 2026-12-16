@@ -500,7 +500,7 @@ impl Holder {
         }
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");
-        cmd.env("PANALLEL_CORE_TERMINAL_ID", id.to_string());
+        cmd.env("DIPTYCH_CORE_TERMINAL_ID", id.to_string());
         cmd.env(crate::paths::HOME_ENV, &self.home);
         // A token from our own environment belongs to another terminal.
         cmd.env_remove(TOKEN_ENV);

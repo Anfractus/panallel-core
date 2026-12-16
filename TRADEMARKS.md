@@ -1,11 +1,11 @@
 # Trademark policy
 
-"Panallel", "panallel-core", "Anfractus" and their logos are trademarks of
+"Diptych", "diptych-core", "Anfractus" and their logos are trademarks of
 Anfractus. The code is open source, but its license does not give anyone the
 right to use these names or logos. This policy explains what you can do with
 them.
 
-The goal is simple: anyone who sees the Panallel name should be able to trust
+The goal is simple: anyone who sees the Diptych name should be able to trust
 that it means the real thing, made by Anfractus.
 
 ## What you can do without asking
@@ -13,15 +13,15 @@ that it means the real thing, made by Anfractus.
 - **Talk about the project.** Use the names to refer to it truthfully in
   articles, reviews, tutorials, videos, talks and social media posts.
 - **Say what your work is built on or works with**, for example "built on
-  panallel-core", "a theme for Panallel" or "works with Panallel", as long as
+  diptych-core", "a theme for Diptych" or "works with Diptych", as long as
   it is clear that your work is yours and not made by Anfractus.
 - **Share official releases unchanged**, under their own names.
-- **Mention that a fork is based on Panallel**, under its own different name.
+- **Mention that a fork is based on Diptych**, under its own different name.
 
 ## What needs our written permission
 
 - **Modified versions and forks.** A modified version you distribute must use a
-  different name and logo. You can still say it is based on Panallel.
+  different name and logo. You can still say it is based on Diptych.
 - **Names of other things.** Using the names or logos, or anything that looks
   or sounds confusingly similar, in the name of a product, company, domain,
   package, app or social media account.

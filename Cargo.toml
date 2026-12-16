@@ -1,13 +1,13 @@
 [workspace]
 resolver = "3"
-members = ["crates/panallel-core"]
+members = ["crates/diptych-core"]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.96"
 publish = false
-repository = "https://github.com/Anfractus/panallel-core"
+repository = "https://github.com/Anfractus/diptych-core"
 license = "AGPL-3.0-only"
 
 [workspace.lints.rust]

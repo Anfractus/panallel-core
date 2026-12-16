@@ -1,4 +1,4 @@
-//! Where panallel-core keeps its files and how its processes find each other.
+//! Where diptych-core keeps its files and how its processes find each other.
 
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 
 /// Overrides the state folder. Tests use it to run isolated servers.
-pub const HOME_ENV: &str = "PANALLEL_CORE_HOME";
+pub const HOME_ENV: &str = "DIPTYCH_CORE_HOME";
 
 #[derive(Clone, Debug)]
 pub struct Paths {
@@ -15,7 +15,7 @@ pub struct Paths {
 }
 
 impl Paths {
-    /// The state folder from `PANALLEL_CORE_HOME`, or the platform default.
+    /// The state folder from `DIPTYCH_CORE_HOME`, or the platform default.
     pub fn resolve() -> Result<Self> {
         let home = match std::env::var_os(HOME_ENV) {
             Some(home) if !home.is_empty() => PathBuf::from(home),
@@ -63,7 +63,7 @@ impl Paths {
         // folder so that users and isolated test servers never collide.
         let home = self.home.to_string_lossy().to_lowercase();
         format!(
-            r"\\.\pipe\panallel-core-{}-{:016x}-{role}",
+            r"\\.\pipe\diptych-core-{}-{:016x}-{role}",
             crate::platform::user_name(),
             fnv1a(home.as_bytes())
         )
@@ -101,18 +101,18 @@ fn default_home() -> Result<PathBuf> {
     #[cfg(windows)]
     {
         match std::env::var_os("LOCALAPPDATA") {
-            Some(dir) if !dir.is_empty() => Ok(PathBuf::from(dir).join("panallel-core")),
+            Some(dir) if !dir.is_empty() => Ok(PathBuf::from(dir).join("diptych-core")),
             _ => bail!("LOCALAPPDATA is not set; set {HOME_ENV} to choose a state folder"),
         }
     }
     #[cfg(unix)]
     {
         if let Some(dir) = std::env::var_os("XDG_STATE_HOME").filter(|d| !d.is_empty()) {
-            return Ok(PathBuf::from(dir).join("panallel-core"));
+            return Ok(PathBuf::from(dir).join("diptych-core"));
         }
         match std::env::var_os("HOME") {
             Some(home) if !home.is_empty() => {
-                Ok(PathBuf::from(home).join(".local/state/panallel-core"))
+                Ok(PathBuf::from(home).join(".local/state/diptych-core"))
             }
             _ => bail!("HOME is not set; set {HOME_ENV} to choose a state folder"),
         }

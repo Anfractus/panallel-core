@@ -705,7 +705,7 @@ mod tests {
     use super::*;
 
     fn line_of(args: &[&str]) -> String {
-        let mut cmd = Command::new(r"C:\Program Files\panallel-core.exe");
+        let mut cmd = Command::new(r"C:\Program Files\diptych-core.exe");
         cmd.args(args);
         let line = command_line(&cmd).unwrap();
         assert_eq!(line.last(), Some(&0));
@@ -714,7 +714,7 @@ mod tests {
 
     #[test]
     fn command_lines_keep_arguments_apart() {
-        let program = r#""C:\Program Files\panallel-core.exe""#;
+        let program = r#""C:\Program Files\diptych-core.exe""#;
         assert_eq!(line_of(&["server", "run"]), format!("{program} server run"));
         assert_eq!(line_of(&[""]), format!(r#"{program} """#));
         assert_eq!(
@@ -729,14 +729,14 @@ mod tests {
 
     #[test]
     fn nul_characters_are_refused() {
-        let mut cmd = Command::new("panallel-core.exe");
+        let mut cmd = Command::new("diptych-core.exe");
         cmd.arg("a\0b");
         assert_eq!(
             command_line(&cmd).unwrap_err().kind(),
             io::ErrorKind::InvalidInput
         );
-        let mut cmd = Command::new("panallel-core.exe");
-        cmd.env("PANALLEL_CORE_TEST", "a\0b");
+        let mut cmd = Command::new("diptych-core.exe");
+        cmd.env("DIPTYCH_CORE_TEST", "a\0b");
         assert_eq!(
             environment_block(&cmd).unwrap_err().kind(),
             io::ErrorKind::InvalidInput
@@ -745,11 +745,11 @@ mod tests {
 
     #[test]
     fn the_environment_takes_changes_whatever_the_case() {
-        let mut cmd = Command::new("panallel-core.exe");
+        let mut cmd = Command::new("diptych-core.exe");
         cmd.env("pAtH", "changed")
-            .env("Panallel_Core_Test_Var", "1")
-            .env_remove("panallel_core_test_var")
-            .env("PANALLEL_CORE_TEST_SET", "2");
+            .env("Diptych_Core_Test_Var", "1")
+            .env_remove("diptych_core_test_var")
+            .env("DIPTYCH_CORE_TEST_SET", "2");
         let block = environment_block(&cmd).unwrap();
         assert!(block.ends_with(&[0, 0]));
         let text = String::from_utf16_lossy(&block[..block.len() - 2]);
@@ -758,8 +758,8 @@ mod tests {
         let name = |entry: &str| entry[..1 + entry[1..].find('=').unwrap()].to_uppercase();
         let paths: Vec<&&str> = entries.iter().filter(|e| name(e) == "PATH").collect();
         assert_eq!(paths, [&"pAtH=changed"]);
-        assert!(!entries.iter().any(|e| name(e) == "PANALLEL_CORE_TEST_VAR"));
-        assert!(entries.contains(&"PANALLEL_CORE_TEST_SET=2"));
+        assert!(!entries.iter().any(|e| name(e) == "DIPTYCH_CORE_TEST_VAR"));
+        assert!(entries.contains(&"DIPTYCH_CORE_TEST_SET=2"));
         let keys: Vec<Vec<u16>> = entries
             .iter()
             .map(|e| env_key(OsStr::new(&name(e))))

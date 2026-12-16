@@ -1,13 +1,13 @@
-# Contributing to panallel-core
+# Contributing to diptych-core
 
-Thank you for helping make panallel-core better. The project grows with its
+Thank you for helping make diptych-core better. The project grows with its
 community: bug reports, ideas, documentation fixes and code are all welcome.
 
 ## Ways to help
 
 - **Report a bug.** Open an issue with what you did, what you expected and what
   happened instead. Include your operating system, your terminal and the output
-  of `panallel-core --version`.
+  of `diptych-core --version`.
 - **Suggest an idea.** Open an issue and describe the problem you want solved.
 - **Send a pull request.** Small fixes can go straight to a pull request. For
   bigger changes, open an issue first so we can agree on the approach before you
@@ -34,7 +34,7 @@ everything they started.
 - **Never log what users type.** Terminal input and output, and environment
   variable values, must never reach the logs.
 - **Keep platform code in one place.** Code for one operating system belongs in
-  `crates/panallel-core/src/platform/`.
+  `crates/diptych-core/src/platform/`.
 - **Test what you change.** Add or update tests, and make sure the checks above
   pass.
 - **Keep pull requests focused:** one change per pull request, with a short
@@ -58,6 +58,6 @@ Please do not report security problems in public issues. See
 
 ## License
 
-panallel-core is licensed under the
+diptych-core is licensed under the
 [GNU Affero General Public License v3.0](LICENSE) (AGPL-3.0-only). The name and
 logo are covered by the [trademark policy](TRADEMARKS.md).

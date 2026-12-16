@@ -59,14 +59,14 @@ const WATCH_EVERY: Duration = Duration::from_secs(1);
 const MAX_REPORTERS: usize = 64;
 /// Lets programs ask to run again when the server runs with administrator
 /// rights, which it otherwise refuses.
-pub const RESUME_ELEVATED_ENV: &str = "PANALLEL_CORE_RESUME_ELEVATED";
+pub const RESUME_ELEVATED_ENV: &str = "DIPTYCH_CORE_RESUME_ELEVATED";
 
 /// Runs the server in this process until it is stopped.
 pub fn run(paths: &Paths) -> Result<()> {
     paths.ensure()?;
     let Some(_lock) = paths.try_lock("server")? else {
         bail!(
-            "a panallel-core server is already running for {}",
+            "a diptych-core server is already running for {}",
             paths.home.display()
         );
     };
@@ -168,7 +168,7 @@ async fn serve(paths: &Paths) -> Result<()> {
             if protocol != HOLDER_PROTOCOL {
                 bail!(
                     "the running holder (pid {pid}) speaks protocol {protocol}, this server \
-                     speaks {HOLDER_PROTOCOL}; end it with `panallel-core server stop --all`"
+                     speaks {HOLDER_PROTOCOL}; end it with `diptych-core server stop --all`"
                 );
             }
             break terminals;
