@@ -34,6 +34,39 @@ closes, so keep its standard input open while waiting for answers. With
 `--no-start` it exits with code 3 instead of starting a server that is not
 running.
 
+### Several connections at once
+
+`panallel-core connect --mux` carries any number of connections over one
+standard input and output. Each connection, called a stream here, works
+exactly like one made with `connect`. An app that reaches another machine
+this way needs only one SSH connection to it, however many terminals it
+shows. Both directions carry frames:
+
+| Bytes | Field |
+| ----- | ----- |
+| 1 | kind |
+| 4 | stream number, little-endian |
+| 4 | payload length, little-endian; at most 1 MiB |
+| n | payload |
+
+| Kind | Name | Direction | Payload |
+| ---- | ---- | --------- | ------- |
+| 1 | OPEN | app to panallel-core | JSON: `{"start": true}` also starts the server when it is not running |
+| 2 | DATA | both | bytes of the stream, unchanged |
+| 3 | CLOSE | both | from the app: empty, and ends the stream |
+
+The app picks the number of each new stream and never uses one twice. It may
+send DATA right after OPEN: what arrives before the server answers waits for
+it. panallel-core sends CLOSE once for every stream it was asked to open, when
+the stream ends for any reason, including the app closing it. When the stream
+could not be opened, the payload says why: `{"error": "not-running", "message":
+"..."}` when the server is not running and `start` was not set, or `"error":
+"failed"` otherwise. Frames of other kinds are skipped. Closing standard input
+ends every stream.
+
+Versions of panallel-core from before `--mux` exit with code 2 and name the
+option on standard error; apps can fall back to one `connect` per connection.
+
 ### On other machines
 
 `panallel-core connect --on <machine>` connects to the server on another

@@ -118,6 +118,9 @@ enum Command {
         /// Exit with code 3 instead of starting the server when it is not running
         #[arg(long)]
         no_start: bool,
+        /// Carry several connections at once, in frames (see docs/protocol.md)
+        #[arg(long, conflicts_with = "no_start")]
+        mux: bool,
     },
     /// Print the API's JSON Schema
     Schema,
@@ -212,13 +215,19 @@ fn run(cli: Cli) -> Result<i32> {
             action: ServerAction::Run,
         } => panallel_core::server::run(&paths).map(|()| 0),
         Command::TestProgram => test_program(),
-        Command::Connect { no_start } => {
+        Command::Connect { no_start, mux } => {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()?;
             // Terminals waiting to come back are reason enough to start.
             let start = !no_start || panallel_core::restore::any(&paths);
-            let code = runtime.block_on(connect_stdio(&paths, start));
+            let code = if mux {
+                runtime
+                    .block_on(panallel_core::mux::serve(&paths))
+                    .map(|()| 0)
+            } else {
+                runtime.block_on(connect_stdio(&paths, start))
+            };
             // A read of standard input may still be waiting; don't wait for it.
             runtime.shutdown_background();
             code

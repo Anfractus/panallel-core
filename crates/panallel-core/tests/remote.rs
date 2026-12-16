@@ -7,10 +7,13 @@
 
 #![cfg(unix)]
 
-use std::io::{BufRead, BufReader, Write};
+use std::collections::BTreeMap;
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
+
+use panallel_core::mux;
 
 const BIN: &str = env!("CARGO_BIN_EXE_panallel-core");
 
@@ -160,6 +163,46 @@ fn machines_run_terminals_over_ssh() {
         .read_line(&mut answer)
         .unwrap();
     assert!(answer.contains(&format!(r#""id":"{id}""#)), "{answer}");
+    drop(input);
+    assert!(app.wait().unwrap().success());
+
+    // Or through one SSH connection for many, with `connect --mux`.
+    let mut app = s
+        .command(&["connect", "--mux", "--on", "box"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = app.stdin.take().unwrap();
+    let list = br#"{"jsonrpc":"2.0","id":1,"method":"terminal.list","params":{}}
+"#;
+    for stream in [1, 2] {
+        input
+            .write_all(&mux::encode(mux::OPEN, stream, b"{}"))
+            .unwrap();
+        input
+            .write_all(&mux::encode(mux::DATA, stream, list))
+            .unwrap();
+    }
+    input.flush().unwrap();
+    let mut output = app.stdout.take().unwrap();
+    let mut answers: BTreeMap<u32, Vec<u8>> = BTreeMap::new();
+    let has_list = |data: &[u8]| String::from_utf8_lossy(data).contains(&format!(r#""id":"{id}""#));
+    while answers.values().filter(|data| has_list(data)).count() < 2 {
+        let mut header = [0u8; mux::HEADER_LEN];
+        output.read_exact(&mut header).unwrap();
+        let stream = u32::from_le_bytes(header[1..5].try_into().unwrap());
+        let len = u32::from_le_bytes(header[5..9].try_into().unwrap()) as usize;
+        let mut payload = vec![0u8; len];
+        output.read_exact(&mut payload).unwrap();
+        assert_eq!(
+            header[0],
+            mux::DATA,
+            "stream {stream} closed: {}",
+            String::from_utf8_lossy(&payload)
+        );
+        answers.entry(stream).or_default().extend(payload);
+    }
     drop(input);
     assert!(app.wait().unwrap().success());
 

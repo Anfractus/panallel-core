@@ -82,7 +82,9 @@ Schema of every method.
 
 Apps can also run `panallel-core connect` and talk to the engine over its
 standard input and output: it starts the engine when needed and checks that the
-connection is really yours before passing anything through.
+connection is really yours before passing anything through. With `--mux` it
+carries any number of connections at once, so an app needs only one SSH
+connection per server, however many terminals it shows.
 
 ## Building from source
 

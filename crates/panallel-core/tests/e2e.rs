@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use panallel_core::client::Client;
 use panallel_core::frame;
 use panallel_core::ipc::BoxStream;
+use panallel_core::mux;
 use panallel_core::paths::Paths;
 use panallel_core::protocol::{
     AttachParams, BlockedKind, Empty, Event, ExitEvent, IdParams, ListParams, ListResult,
@@ -1056,4 +1057,182 @@ fn a_server_started_through_a_relay_keeps_none_of_its_pipes() {
         String::from_utf8_lossy(&status.stdout).contains("The server is running"),
         "{status:?}"
     );
+}
+
+/// `connect --mux`, driven the way an app drives it.
+struct Mux {
+    child: std::process::Child,
+    stdin: Option<std::process::ChildStdin>,
+    frames: std::sync::mpsc::Receiver<mux::Frame>,
+    /// Bytes received so far on each stream.
+    data: BTreeMap<u32, Vec<u8>>,
+    /// Streams the core closed, with the payload of their `CLOSE`.
+    closed: BTreeMap<u32, Vec<u8>>,
+}
+
+impl Mux {
+    fn spawn(env: &Env) -> Self {
+        use std::io::Read;
+        use std::process::Stdio;
+
+        let mut child = Command::new(EXE)
+            .args(["connect", "--mux"])
+            .env("PANALLEL_CORE_HOME", &env.paths.home)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stdin = child.stdin.take();
+        let mut stdout = child.stdout.take().unwrap();
+        let (sender, frames) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            loop {
+                let mut header = [0u8; mux::HEADER_LEN];
+                if stdout.read_exact(&mut header).is_err() {
+                    break;
+                }
+                let stream = u32::from_le_bytes(header[1..5].try_into().unwrap());
+                let len = u32::from_le_bytes(header[5..9].try_into().unwrap()) as usize;
+                let mut payload = vec![0u8; len];
+                if stdout.read_exact(&mut payload).is_err() {
+                    break;
+                }
+                let frame = mux::Frame {
+                    kind: header[0],
+                    stream,
+                    payload,
+                };
+                if sender.send(frame).is_err() {
+                    break;
+                }
+            }
+        });
+        Self {
+            child,
+            stdin,
+            frames,
+            data: BTreeMap::new(),
+            closed: BTreeMap::new(),
+        }
+    }
+
+    fn send(&mut self, kind: u8, stream: u32, payload: &[u8]) {
+        use std::io::Write;
+
+        let stdin = self.stdin.as_mut().unwrap();
+        stdin
+            .write_all(&mux::encode(kind, stream, payload))
+            .unwrap();
+        stdin.flush().unwrap();
+    }
+
+    fn open(&mut self, stream: u32, start: bool) {
+        let params = serde_json::to_vec(&mux::OpenParams { start }).unwrap();
+        self.send(mux::OPEN, stream, &params);
+    }
+
+    /// Sends one JSON-RPC request on a stream.
+    fn call(&mut self, stream: u32, id: u64, method: &str, params: serde_json::Value) {
+        let mut line = serde_json::to_vec(&serde_json::json!({
+            "jsonrpc": "2.0", "id": id, "method": method, "params": params,
+        }))
+        .unwrap();
+        line.push(b'\n');
+        self.send(mux::DATA, stream, &line);
+    }
+
+    /// The JSON messages received on a stream.
+    fn messages(&self, stream: u32) -> Vec<serde_json::Value> {
+        let data = self
+            .data
+            .get(&stream)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        data.split(|&b| b == b'\n')
+            .filter_map(|line| serde_json::from_slice(line).ok())
+            .collect()
+    }
+
+    /// Takes in frames until `check` holds.
+    fn until(&mut self, what: &str, check: impl Fn(&Self) -> bool) {
+        let deadline = Instant::now() + TIMEOUT;
+        while !check(self) {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match self.frames.recv_timeout(left) {
+                Ok(frame) if frame.kind == mux::DATA => {
+                    self.data
+                        .entry(frame.stream)
+                        .or_default()
+                        .extend(frame.payload);
+                }
+                Ok(frame) if frame.kind == mux::CLOSE => {
+                    assert!(
+                        self.closed.insert(frame.stream, frame.payload).is_none(),
+                        "stream {} was closed twice",
+                        frame.stream
+                    );
+                }
+                Ok(frame) => panic!("unexpected frame kind {}", frame.kind),
+                Err(e) => panic!("waiting for {what}: {e}"),
+            }
+        }
+    }
+
+    /// The answer to request `id` on a stream, once it came.
+    fn answer(&self, stream: u32, id: u64) -> Option<serde_json::Value> {
+        self.messages(stream).into_iter().find(|m| m["id"] == id)
+    }
+}
+
+#[test]
+fn connect_mux_carries_several_connections() {
+    let env = Env::without_server();
+    let mut mux = Mux::spawn(&env);
+
+    // Without `start`, a stopped server stays stopped, and the stream says so.
+    mux.open(1, false);
+    mux.call(1, 1, "hello", serde_json::json!({ "client": "test" }));
+    mux.until("the refusal", |m| m.closed.contains_key(&1));
+    let reason: mux::CloseReason = serde_json::from_slice(&mux.closed[&1]).unwrap();
+    assert_eq!(reason.error, "not-running");
+    assert!(!env.cli(&["server", "status"]).status.success());
+
+    // With `start` it starts; what was sent before the server answered waits for it.
+    mux.open(2, true);
+    mux.call(2, 1, "hello", serde_json::json!({ "client": "test" }));
+    mux.until("hello", |m| m.answer(2, 1).is_some());
+    assert_eq!(mux.answer(2, 1).unwrap()["result"]["protocol"], 1);
+
+    // One stream hears events while another starts a terminal.
+    mux.open(3, false);
+    mux.call(3, 1, "hello", serde_json::json!({ "client": "test" }));
+    mux.call(3, 2, "events.subscribe", serde_json::json!({}));
+    mux.until("the subscription", |m| m.answer(3, 2).is_some());
+    let start = serde_json::json!({ "argv": test_program(), "name": "over mux" });
+    mux.call(2, 2, "terminal.start", start);
+    mux.until("the start", |m| m.answer(2, 2).is_some());
+    let id = mux.answer(2, 2).unwrap()["result"]["id"].clone();
+    assert!(id.is_string(), "{:?}", mux.answer(2, 2));
+    mux.until("the event", |m| {
+        m.messages(3).iter().any(|e| {
+            e["params"]["event"] == "terminal.started" && e["params"]["terminal"]["id"] == id
+        })
+    });
+
+    // A stream the app closes is closed back, and the others go on.
+    mux.send(mux::CLOSE, 3, b"");
+    mux.until("the close", |m| m.closed.contains_key(&3));
+    assert!(mux.closed[&3].is_empty());
+    mux.call(2, 3, "terminal.kill", serde_json::json!({ "id": id }));
+    mux.until("the kill", |m| m.answer(2, 3).is_some());
+    assert!(mux.answer(2, 3).unwrap().get("error").is_none());
+
+    // Frames of kinds it does not know are skipped.
+    mux.send(200, 2, b"from a newer app");
+    mux.call(2, 4, "terminal.list", serde_json::json!({}));
+    mux.until("the list", |m| m.answer(2, 4).is_some());
+
+    // The end of the input ends everything.
+    mux.stdin = None;
+    assert!(wait_child(&mut mux.child).success());
 }
