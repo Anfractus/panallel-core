@@ -190,6 +190,32 @@ fn machines_run_terminals_over_ssh() {
     drop(input);
     assert!(app.wait().unwrap().success());
 
+    // Changes there are watched from here.
+    let mut app = s
+        .command(&["connect", "--on", "box"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = app.stdin.take().unwrap();
+    let mut output = BufReader::new(app.stdout.take().unwrap());
+    let notes = format!("{}/notes", s.folder());
+    let request = serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "file.watch", "params": {"paths": [notes]}});
+    writeln!(input, "{request}").unwrap();
+    let mut answer = String::new();
+    output.read_line(&mut answer).unwrap();
+    assert!(answer.contains("\"result\""), "{answer}");
+    std::fs::write(format!("{notes}/new.txt"), "seen").unwrap();
+    let mut event = String::new();
+    output.read_line(&mut event).unwrap();
+    assert!(
+        event.contains("file.changed") && event.contains("new.txt"),
+        "{event}"
+    );
+    drop(input);
+    let _ = app.kill();
+    let _ = app.wait();
+
     // Or through one SSH connection for many, with `connect --mux`.
     let mut app = s
         .command(&["connect", "--mux", "--on", "box"])

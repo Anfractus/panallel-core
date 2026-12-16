@@ -15,8 +15,8 @@ use diptych_core::protocol::{
     AttachParams, BlockedKind, Empty, Encoding, Event, ExitEvent, FileInfo, FileKind,
     FileReadParams, FileReadResult, FileWriteParams, FolderList, IdParams, ListParams, ListResult,
     PathParams, ProgramState, ReadParams, ReadResult, ResizeParams, ResumeParams, RpcError,
-    RunParams, RunResult, StartParams, TerminalInfo, TerminalStatus, WriteParams, attach,
-    error as code,
+    RunParams, RunResult, StartParams, TerminalInfo, TerminalStatus, WatchEvent, WatchParams,
+    WriteParams, attach, error as code,
 };
 use tokio::io::{BufReader, ReadHalf, WriteHalf};
 
@@ -1601,4 +1601,134 @@ async fn files_are_read_written_and_listed() {
         .await
         .unwrap_err();
     assert_eq!(rpc_code(err), code::INVALID_PARAMS);
+}
+
+async fn watch(
+    env: &Env,
+    paths: &[PathBuf],
+    recursive: bool,
+) -> anyhow::Result<(Client, Vec<String>)> {
+    let mut client = env.client().await;
+    let result = client
+        .watch(WatchParams {
+            paths: paths
+                .iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect(),
+            recursive: Some(recursive),
+        })
+        .await?;
+    Ok((client, result.paths))
+}
+
+/// Waits for a change to `path`; returns every path reported until then.
+async fn changed(client: &mut Client, path: &std::path::Path) -> Vec<String> {
+    let want = path.to_string_lossy().into_owned();
+    let mut seen = Vec::new();
+    loop {
+        let event = tokio::time::timeout(TIMEOUT, client.next_change())
+            .await
+            .unwrap_or_else(|_| panic!("no change to {want} arrived; saw {seen:?}"))
+            .unwrap()
+            .expect("the server closed the watching connection");
+        match event {
+            WatchEvent::Changed { paths } => {
+                let found = paths.contains(&want);
+                seen.extend(paths);
+                if found {
+                    return seen;
+                }
+            }
+            WatchEvent::Resync => panic!("asked to read everything again; saw {seen:?}"),
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn files_and_folders_are_watched() {
+    let env = Env::without_server();
+    let mut client = env.start_and_connect().await;
+    assert!(client.hello.features.iter().any(|f| f == "watch"));
+    let w = env.dir.path().join("watched");
+    std::fs::create_dir_all(w.join("sub")).unwrap();
+    std::fs::write(w.join("a.txt"), "a").unwrap();
+
+    // A folder reports what is directly in it.
+    let (mut folder, paths) = watch(&env, std::slice::from_ref(&w), false).await.unwrap();
+    assert_eq!(paths, [w.to_string_lossy()]);
+    std::fs::write(w.join("b.txt"), "b").unwrap();
+    changed(&mut folder, &w.join("b.txt")).await;
+    std::fs::write(w.join("sub").join("deep.txt"), "deep").unwrap();
+    std::fs::write(w.join("c.txt"), "c").unwrap();
+    let seen = changed(&mut folder, &w.join("c.txt")).await;
+    assert!(!seen.iter().any(|p| p.ends_with("deep.txt")), "{seen:?}");
+
+    // And everything inside it when asked.
+    let (mut tree, _) = watch(&env, std::slice::from_ref(&w), true).await.unwrap();
+    std::fs::write(w.join("sub").join("deep2.txt"), "deep").unwrap();
+    changed(&mut tree, &w.join("sub").join("deep2.txt")).await;
+
+    // A file, also when it is replaced, and one that is not there yet.
+    let (a, later) = (w.join("a.txt"), w.join("later.txt"));
+    let (mut files, _) = watch(&env, &[a.clone(), later.clone()], false)
+        .await
+        .unwrap();
+    let _: FileInfo = client
+        .call(
+            "file.write",
+            FileWriteParams {
+                path: a.to_string_lossy().into_owned(),
+                content: "replaced".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let mut seen = changed(&mut files, &a).await;
+    std::fs::write(w.join("other.txt"), "x").unwrap();
+    std::fs::write(&later, "now").unwrap();
+    seen.extend(changed(&mut files, &later).await);
+    std::fs::write(&a, "again").unwrap();
+    seen.extend(changed(&mut files, &a).await);
+    let mine = [a.to_string_lossy(), later.to_string_lossy()];
+    assert!(
+        seen.iter().all(|p| mine.contains(&p.as_str().into())),
+        "{seen:?}"
+    );
+
+    // Relative paths start at the home folder.
+    let mut home = env.client().await;
+    let result = home
+        .watch(WatchParams {
+            paths: vec![".".into()],
+            recursive: None,
+        })
+        .await
+        .unwrap();
+    let expected = diptych_core::platform::home_dir().unwrap();
+    assert_eq!(std::path::Path::new(&result.paths[0]), expected);
+    drop(home);
+
+    // What cannot be watched is an error, and the connection stays usable.
+    let mut other = env.client().await;
+    for (paths, expected) in [
+        (vec![w.join("missing").join("x.txt")], code::NOT_FOUND),
+        (vec![], code::INVALID_PARAMS),
+    ] {
+        let err = other
+            .watch(WatchParams {
+                paths: paths
+                    .iter()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .collect(),
+                recursive: None,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(rpc_code(err), expected);
+    }
+    let _: ListResult = other
+        .call("terminal.list", ListParams::default())
+        .await
+        .unwrap();
 }

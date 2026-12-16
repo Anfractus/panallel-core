@@ -28,6 +28,7 @@ pub mod screen;
 pub mod server;
 pub mod status;
 pub mod vtfilter;
+pub mod watches;
 
 /// The version of this build.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

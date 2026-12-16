@@ -32,11 +32,12 @@ use crate::protocol::{
     AttachParams, Empty, Event, ExitEvent, FileReadParams, FileWriteParams, HelloResult, IdParams,
     ListParams, ListResult, PROTOCOL, PathParams, ReadParams, Request, ResizeParams, Response,
     ResumeInfo, ResumeParams, RpcError, RunParams, StartParams, StopParams, SubscribeParams,
-    TerminalInfo, TerminalStatus, WriteParams, attach, error as code,
+    TerminalInfo, TerminalStatus, WatchParams, WatchResult, WriteParams, attach, error as code,
 };
 use crate::restore::{self, Record, Saved};
 use crate::resume::{self, Token, Verdict};
 use crate::screen::{AttachMsg, Change, Hooks, Notify, OnResume, Respond, Screen};
+use crate::watches::{self, Watch};
 use crate::{commands, files};
 
 const DEFAULT_COLS: u16 = 80;
@@ -645,6 +646,26 @@ impl Core {
                     }
                 }
             }
+            if request.method == "file.watch" {
+                match prepare_watch(request.params).await {
+                    Ok((watch, paths)) => {
+                        let reply_id = id.unwrap_or(Value::Null);
+                        if reply(&mut conn, reply_id, to_value(WatchResult { paths }))
+                            .await
+                            .is_ok()
+                        {
+                            run_watch(conn, watch).await;
+                        }
+                        return;
+                    }
+                    Err(e) => {
+                        if let Some(id) = id {
+                            let _ = reply(&mut conn, id, Err(e)).await;
+                        }
+                        continue;
+                    }
+                }
+            }
             if request.method == "terminal.attach" {
                 match self.prepare_attach(request.params).await {
                     Ok((term, info, rx)) => {
@@ -679,7 +700,7 @@ impl Core {
                 version: crate::VERSION.to_owned(),
                 pid: std::process::id(),
                 features: [
-                    "attach", "labels", "status", "events", "resume", "commands", "files",
+                    "attach", "labels", "status", "events", "resume", "commands", "files", "watch",
                 ]
                 .map(str::to_owned)
                 .to_vec(),
@@ -1339,7 +1360,7 @@ fn program_path(program: &str) -> Result<String, String> {
 
 /// Sends events over a subscribed connection until the client goes away.
 async fn run_events(conn: BufReader<BoxStream>, mut events: broadcast::Receiver<Event>) {
-    let (mut reader, mut writer) = tokio::io::split(conn);
+    let (reader, mut writer) = tokio::io::split(conn);
     let send = async {
         loop {
             let event = match events.recv().await {
@@ -1347,30 +1368,85 @@ async fn run_events(conn: BufReader<BoxStream>, mut events: broadcast::Receiver<
                 Err(broadcast::error::RecvError::Lagged(_)) => Event::Resync,
                 Err(broadcast::error::RecvError::Closed) => break,
             };
-            let message = serde_json::json!({
-                "jsonrpc": "2.0",
-                "method": "event",
-                "params": event,
-            });
-            let mut line = serde_json::to_vec(&message).unwrap_or_default();
-            line.push(b'\n');
-            if writer.write_all(&line).await.is_err() || writer.flush().await.is_err() {
-                break;
-            }
-        }
-    };
-    // The client sends nothing more; reading tells when it goes away.
-    let receive = async {
-        let mut buf = [0u8; 1024];
-        while let Ok(n) = reader.read(&mut buf).await {
-            if n == 0 {
+            if !send_event(&mut writer, &event).await {
                 break;
             }
         }
     };
     tokio::select! {
         () = send => {}
-        () = receive => {}
+        () = until_closed(reader) => {}
+    }
+}
+
+/// Checks the paths and starts watching them, before the reply, so nothing
+/// after the reply is missed.
+async fn prepare_watch(params: Value) -> RpcResult<(Watch, Vec<String>)> {
+    let params: WatchParams = parse(params)?;
+    if params.paths.is_empty() || params.paths.len() > watches::MAX_PATHS {
+        return Err(RpcError::new(
+            code::INVALID_PARAMS,
+            format!("give 1 to {} paths to watch", watches::MAX_PATHS),
+        ));
+    }
+    blocking(move |home| {
+        let paths = params
+            .paths
+            .iter()
+            .map(|p| files::resolve(p, home))
+            .collect::<RpcResult<Vec<_>>>()?;
+        let watch = Watch::start(&paths, params.recursive.unwrap_or(false))?;
+        let paths = paths
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+        Ok((watch, paths))
+    })
+    .await
+}
+
+async fn run_watch(conn: BufReader<BoxStream>, watch: Watch) {
+    let changes = watch.changes();
+    let (reader, mut writer) = tokio::io::split(conn);
+    let send = async {
+        loop {
+            let event = changes.next().await;
+            if !send_event(&mut writer, &event).await {
+                break;
+            }
+        }
+    };
+    tokio::select! {
+        () = send => {}
+        () = until_closed(reader) => {}
+    }
+    // Stopping a system watcher may wait for its thread.
+    let _ = tokio::task::spawn_blocking(move || drop(watch)).await;
+}
+
+/// Sends one `event` notification; false once the client is gone.
+async fn send_event<W: tokio::io::AsyncWrite + Unpin>(
+    writer: &mut W,
+    event: &impl Serialize,
+) -> bool {
+    let message = serde_json::json!({
+        "jsonrpc": "2.0",
+        "method": "event",
+        "params": event,
+    });
+    let mut line = serde_json::to_vec(&message).unwrap_or_default();
+    line.push(b'\n');
+    writer.write_all(&line).await.is_ok() && writer.flush().await.is_ok()
+}
+
+/// A notification connection carries nothing more from the client: reading
+/// tells when it goes away.
+async fn until_closed<R: tokio::io::AsyncRead + Unpin>(mut reader: R) {
+    let mut buf = [0u8; 1024];
+    while let Ok(n) = reader.read(&mut buf).await {
+        if n == 0 {
+            break;
+        }
     }
 }
 

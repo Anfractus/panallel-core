@@ -533,6 +533,38 @@ pub struct FileWriteParams {
 }
 
 /// The API's JSON Schema: every method with its params and result.
+#[derive(Debug, Default, Serialize, Deserialize, JsonSchema)]
+pub struct WatchParams {
+    /// Files and folders to watch: absolute paths, or relative to the home
+    /// folder. A file need not exist yet, but its folder must.
+    pub paths: Vec<String>,
+    /// Also watch everything inside the folders, at any depth. Without it a
+    /// folder reports changes to itself and to what is directly in it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recursive: Option<bool>,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub struct WatchResult {
+    /// The watched paths, absolute, in the order they were asked for. Changes
+    /// name paths that start with these.
+    pub paths: Vec<String>,
+}
+
+/// A notification on a watching connection:
+/// `{"jsonrpc":"2.0","method":"event","params":<event>}`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "event")]
+pub enum WatchEvent {
+    /// These paths may have changed: they were created, written, removed or
+    /// renamed. Look at them again to see what they are now.
+    #[serde(rename = "file.changed")]
+    Changed { paths: Vec<String> },
+    /// Changes were missed: read the watched paths again.
+    #[serde(rename = "resync")]
+    Resync,
+}
+
 pub fn schema() -> Value {
     fn method<P: JsonSchema, R: JsonSchema>(description: &str) -> Value {
         serde_json::json!({
@@ -560,6 +592,7 @@ pub fn schema() -> Value {
             "file.write": method::<FileWriteParams, FileInfo>("Replace a file's content in one step."),
             "file.list": method::<PathParams, FolderList>("List a folder."),
             "file.stat": method::<PathParams, FileInfo>("Describe a file, folder or link, without following a link."),
+            "file.watch": method::<WatchParams, WatchResult>("Watch files and folders. After the result the connection carries `event` notifications about them."),
             "events.subscribe": method::<SubscribeParams, Empty>("Receive events. After the result the connection carries `event` notifications."),
             "server.stop": method::<StopParams, Empty>("Stop the server. Terminals keep running unless `all` is set; with `keep` too, they come back the next time it starts."),
         },
@@ -574,5 +607,6 @@ pub fn schema() -> Value {
             "exit": schemars::schema_for!(ExitEvent),
         },
         "event": schemars::schema_for!(Event),
+        "watch_event": schemars::schema_for!(WatchEvent),
     })
 }

@@ -29,8 +29,9 @@ pub fn resolve(path: &str, home: Option<&Path>) -> Result<PathBuf, RpcError> {
         return Err(invalid(format!("{path:?} is not a path")));
     }
     let p = Path::new(path);
+    // Without `.` parts, so paths sent back can be compared as text.
     if p.is_absolute() {
-        return Ok(p.to_owned());
+        return Ok(p.components().collect());
     }
     // On Windows, `\x` and `C:x` are neither absolute nor relative to a folder we know.
     if p.has_root() || matches!(p.components().next(), Some(Component::Prefix(_))) {
@@ -44,7 +45,7 @@ pub fn resolve(path: &str, home: Option<&Path>) -> Result<PathBuf, RpcError> {
             "the home folder is unknown, so give an absolute path",
         )
     })?;
-    Ok(home.join(p))
+    Ok(home.join(p).components().collect())
 }
 
 /// Reads part or all of a file.
@@ -240,7 +241,7 @@ fn invalid(message: impl Into<String>) -> RpcError {
     RpcError::new(code::INVALID_PARAMS, message)
 }
 
-fn failed(path: &Path, doing: &str, e: io::Error) -> RpcError {
+pub(crate) fn failed(path: &Path, doing: &str, e: io::Error) -> RpcError {
     match e.kind() {
         io::ErrorKind::NotFound => {
             RpcError::new(code::NOT_FOUND, format!("nothing is at {}", path.display()))
@@ -268,6 +269,11 @@ mod tests {
         assert_eq!(
             resolve("src/main.rs", Some(&home)).unwrap(),
             home.join("src/main.rs")
+        );
+        assert_eq!(resolve(".", Some(&home)).unwrap(), home);
+        assert_eq!(
+            resolve("./a/./b", Some(&home)).unwrap(),
+            home.join("a").join("b")
         );
         assert!(resolve("", Some(&home)).is_err());
         assert!(resolve("a\0b", Some(&home)).is_err());

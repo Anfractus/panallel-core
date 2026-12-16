@@ -19,6 +19,7 @@ path = "src/lib.rs"
 [dependencies]
 anyhow = "1.0.105"
 base64 = "0.22"
+notify = "9.0.0"
 clap = { version = "4.6.10", features = ["derive"] }
 getrandom = "0.4.4"
 ghostty-vt = "0.9.0"

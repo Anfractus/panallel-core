@@ -98,7 +98,7 @@ Each message is one line of JSON-RPC 2.0, ended by `\n`. Requests without an
 
 ```json
 {"jsonrpc":"2.0","id":1,"method":"hello","params":{"client":"my-tool"}}
-{"jsonrpc":"2.0","id":1,"result":{"protocol":1,"version":"0.1.0","pid":4242,"features":["attach","labels","status","events","resume","commands","files"]}}
+{"jsonrpc":"2.0","id":1,"result":{"protocol":1,"version":"0.1.0","pid":4242,"features":["attach","labels","status","events","resume","commands","files","watch"]}}
 ```
 
 **Compatibility rule.** Within a protocol generation, fields are only added,
@@ -126,6 +126,7 @@ not know. A breaking change starts a new generation.
 | `file.write` | `path`, `content`, `encoding?`, `create_folders?`, `create_new?`, `if_modified?` | file |
 | `file.list` | `path` | `entries`, `truncated` |
 | `file.stat` | `path` | file |
+| `file.watch` | `paths`, `recursive?` | `paths`, then changes |
 
 Without `argv`, `terminal.start` runs the user's shell. Without `cwd` it starts in
 the user's home folder. `env`, when given, is the program's whole environment.
@@ -238,6 +239,41 @@ system does not know it.
 Something missing is error -32001, and a path that cannot be read or written,
 such as a folder given to `file.read` or a file the account may not open, is
 error -32007. Contents are never written to logs.
+
+## Watching
+
+`file.watch` watches files and folders. As with `events.subscribe`, after a
+successful reply the connection carries only notifications; to watch other
+paths, open another connection and close this one. Watching starts before the
+reply, so a client that reads the paths after the reply misses nothing.
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"file.watch","params":{"paths":["code/web","code/web/README.md"]}}
+{"jsonrpc":"2.0","id":1,"result":{"paths":["/home/me/code/web","/home/me/code/web/README.md"]}}
+{"jsonrpc":"2.0","method":"event","params":{"event":"file.changed","paths":["/home/me/code/web/index.html"]}}
+```
+
+- A folder reports changes to itself and to what is directly in it: a file
+  written, added, removed or renamed there, or a folder there whose contents
+  changed. With `recursive: true` it reports everything inside it, at any depth;
+  links inside are not followed.
+- A file reports changes to itself only, also when it is replaced by a new file,
+  as editors and `file.write` do. It need not exist yet, but its folder must; a
+  missing folder is error -32001.
+- `paths` in the reply are the watched paths made absolute, in the order they
+  were asked for, and every change names a path that starts with one of them.
+  A change says what may have changed, not how: look again with `file.stat`,
+  `file.list` or `file.read`.
+- Changes are gathered for 100 ms and sent together. Opening and reading files
+  are not changes.
+- `resync` means changes were missed, because there were too many to keep or
+  the system lost track: read the watched paths again.
+- When a watched folder is removed, watching it may stop, even if it comes back:
+  watch it again.
+- A connection watches at most 1000 paths. On Linux every watched folder, and
+  every folder inside a recursive watch, counts against the system's
+  `fs.inotify.max_user_watches`; past it the watch fails with error -32007. Watch
+  the folders a client shows rather than whole trees.
 
 ## Attaching
 

@@ -11,7 +11,8 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use crate::ipc::{self, BoxStream};
 use crate::paths::Paths;
 use crate::protocol::{
-    Empty, Event, HelloParams, HelloResult, PROTOCOL, Response, SubscribeParams,
+    Empty, Event, HelloParams, HelloResult, PROTOCOL, Response, SubscribeParams, WatchEvent,
+    WatchParams, WatchResult,
 };
 
 /// The server is not running and was not started.
@@ -106,6 +107,21 @@ impl Client {
 
     /// The next event on a subscribed connection, or `None` when the server closed it.
     pub async fn next_event(&mut self) -> Result<Option<Event>> {
+        self.next_notification().await
+    }
+
+    /// Turns this connection into a stream of changes to these paths; read
+    /// them with [`Self::next_change`].
+    pub async fn watch(&mut self, params: WatchParams) -> Result<WatchResult> {
+        self.call("file.watch", params).await
+    }
+
+    /// The next change on a watching connection, or `None` when the server closed it.
+    pub async fn next_change(&mut self) -> Result<Option<WatchEvent>> {
+        self.next_notification().await
+    }
+
+    async fn next_notification<E: DeserializeOwned>(&mut self) -> Result<Option<E>> {
         loop {
             let mut line = Vec::new();
             if self.conn.read_until(b'\n', &mut line).await? == 0 {
