@@ -463,22 +463,33 @@ pub fn ssh(
 /// The `ssh` program: from `DIPTYCH_CORE_SSH`, or the first on `PATH`.
 /// Only absolute `PATH` entries are searched, so a copy in the current folder never runs.
 pub fn ssh_program() -> Result<PathBuf> {
-    if let Some(program) = std::env::var_os(SSH_ENV).filter(|p| !p.is_empty()) {
+    find_program(SSH_ENV, "ssh", "install OpenSSH")
+}
+
+/// A system program: from the environment variable `env`, or the first `name`
+/// on `PATH`. Only absolute `PATH` entries are searched, so a copy in the
+/// current folder never runs.
+pub fn find_program(env: &str, name: &str, install: &str) -> Result<PathBuf> {
+    if let Some(program) = std::env::var_os(env).filter(|p| !p.is_empty()) {
         let program = PathBuf::from(program);
         if !program.is_absolute() || !program.is_file() {
-            bail!("{SSH_ENV} must name the ssh program by its full path");
+            bail!("{env} must name the {name} program by its full path");
         }
         return Ok(program);
     }
-    let name = if cfg!(windows) { "ssh.exe" } else { "ssh" };
+    let file = if cfg!(windows) {
+        format!("{name}.exe")
+    } else {
+        name.to_owned()
+    };
     std::env::var_os("PATH")
         .into_iter()
         .flat_map(|path| std::env::split_paths(&path).collect::<Vec<_>>())
         .filter(|dir| dir.is_absolute())
-        .map(|dir| dir.join(name))
+        .map(|dir| dir.join(&file))
         .find(|file| file.is_file())
         .with_context(|| {
-            format!("cannot find ssh; install OpenSSH, or set {SSH_ENV} to the ssh program")
+            format!("cannot find {name}; {install}, or set {env} to the {name} program")
         })
 }
 

@@ -19,6 +19,7 @@ pub mod mux;
 pub mod paths;
 pub mod platform;
 pub mod protocol;
+pub mod releases;
 pub mod restore;
 pub mod resume;
 pub mod screen;

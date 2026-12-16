@@ -8,7 +8,7 @@ It draws nothing on its own. Diptych and any other client connect to it through 
 
 diptych-core is built by [Anfractus](https://github.com/Anfractus).
 
-> **Status:** early preview. Persistent terminals, status reports, terminals that come back after a reboot and terminals on your own servers over SSH work today on Windows, macOS and Linux; files are next. There are no prebuilt releases yet. Star or watch the repository to follow along.
+> **Status:** early preview. Persistent terminals, status reports, terminals that come back after a reboot and terminals on your own servers over SSH work today on Windows, macOS and Linux; files are next. Star or watch the repository to follow along.
 
 ## Highlights
 
@@ -22,6 +22,25 @@ diptych-core is built by [Anfractus](https://github.com/Anfractus).
 - **A real API.** JSON-RPC over a named pipe on Windows and a Unix socket on macOS and Linux, with a published JSON Schema so clients in any language stay in sync.
 - **Private and local.** Only your user account can connect. Terminal input and output are never written to logs.
 - **First-class on Windows, macOS and Linux.**
+
+## Install
+
+Download diptych-core for your system from the
+[latest release](https://github.com/Anfractus/diptych-core/releases/latest) and
+put it on your `PATH` as `diptych-core` (`diptych-core.exe` on Windows):
+
+| System | File |
+| --- | --- |
+| Windows (x86_64) | `diptych-core-x86_64-pc-windows-msvc.exe` |
+| macOS (Apple silicon) | `diptych-core-aarch64-apple-darwin` |
+| macOS (Intel) | `diptych-core-x86_64-apple-darwin` |
+| Linux (x86_64), any distribution | `diptych-core-x86_64-unknown-linux-musl` |
+| Linux (arm64), any distribution | `diptych-core-aarch64-unknown-linux-musl` |
+
+On macOS and Linux, make it executable with `chmod +x`. Every release lists the
+files' SHA-256 checksums in `SHA256SUMS`, and `gh attestation verify <file>
+--repo Anfractus/diptych-core` confirms that a file was built from this
+repository by its release workflow.
 
 ## Command line
 
@@ -69,9 +88,11 @@ needs to accept your SSH key without asking for a password; `machine add` checks
 this and tells you what to do. Servers can run Linux or macOS, on x86_64 or
 arm64.
 
-When the server runs a different system than your computer (from Windows, for
-example), give `machine add` the diptych-core program built for it with
-`--program FILE`, until releases ship one for every system.
+`machine add` installs the same version of diptych-core on the server. When
+the server runs a different system than your computer (from Windows, for
+example), it downloads the ready-made program for that system from the
+version's release, checks it against the release's checksums, and keeps it for
+your next server. `--program FILE` installs a program of your own instead.
 
 ## For developers
 

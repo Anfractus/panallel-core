@@ -19,6 +19,7 @@ use diptych_core::protocol::{
     ProgramStatus, ReadFormat, ReadParams, ReadResult, ResumeParams, StartParams, StopParams,
     TerminalInfo, TerminalStatus, attach,
 };
+use diptych_core::releases;
 use diptych_core::resume;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
@@ -145,8 +146,8 @@ enum MachineAction {
         /// The SSH port, when it is not the usual one or set in your SSH configuration
         #[arg(long)]
         port: Option<u16>,
-        /// The diptych-core program to install there, when the machine runs
-        /// another system than this one
+        /// Install this diptych-core program there, instead of this one or the
+        /// ready-made one for the machine's system
         #[arg(long, value_name = "FILE")]
         program: Option<PathBuf>,
         /// diptych-core's folder there, for its program and state
@@ -162,7 +163,8 @@ enum MachineAction {
     /// Install this version of diptych-core on a machine again
     Update {
         name: String,
-        /// The diptych-core program to install there
+        /// Install this diptych-core program there, instead of this one or the
+        /// ready-made one for the machine's system
         #[arg(long, value_name = "FILE")]
         program: Option<PathBuf>,
     },
@@ -505,7 +507,7 @@ fn machine_command(paths: &Paths, action: MachineAction) -> Result<i32> {
                 program: String::new(),
                 version: String::new(),
             };
-            install(&mut machine, program.as_deref())?;
+            install(paths, &mut machine, program.as_deref())?;
             note_logout(&machine);
             list.push(machine.clone());
             machines::save(paths, &list)?;
@@ -549,7 +551,7 @@ fn machine_command(paths: &Paths, action: MachineAction) -> Result<i32> {
                 .find(|m| m.name == name)
                 .with_context(|| format!("no machine is named {name}"))?;
             machine.system = reach(&machine.destination, machine.port)?;
-            install(machine, program.as_deref())?;
+            install(paths, machine, program.as_deref())?;
             note_logout(machine);
             let version = machine.version.clone();
             machines::save(paths, &list)?;
@@ -614,21 +616,30 @@ fn reach(destination: &str, port: Option<u16>) -> Result<System> {
     })
 }
 
-/// Installs diptych-core on the machine unless the same program is there already.
-fn install(machine: &mut Machine, program: Option<&Path>) -> Result<()> {
+/// Installs diptych-core on the machine unless the same program is there already:
+/// this program when the machine runs the same system, otherwise the ready-made
+/// one of this version for its system.
+fn install(paths: &Paths, machine: &mut Machine, program: Option<&Path>) -> Result<()> {
     let file = match program {
         Some(file) => file.to_owned(),
         None if System::this() == Some(machine.system) => {
             std::env::current_exe().context("cannot find this program")?
         }
-        None => bail!(
-            "{} runs {}, and this is diptych-core for {} {}. Give diptych-core for {} with --program FILE.",
-            machine.name,
-            machine.system,
-            std::env::consts::OS,
-            std::env::consts::ARCH,
-            machine.system
-        ),
+        None => {
+            let version = diptych_core::VERSION;
+            if !releases::kept(paths, version, machine.system).is_file() {
+                eprintln!(
+                    "Downloading diptych-core {version} for {}...",
+                    machine.system
+                );
+            }
+            releases::program(
+                paths,
+                &releases::Source::resolve()?,
+                version,
+                machine.system,
+            )?
+        }
     };
     let content = machines::read_program(&file, machine.system)?;
     let path = machine.program_for(&content);

@@ -1,0 +1,107 @@
+name: Release
+
+# Pushing a tag such as v0.2.0 publishes a release with diptych-core for every
+# system, its checksums and build attestations. Running the workflow by hand
+# builds them all without publishing anything.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: ${{ matrix.target }}
+    strategy:
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-latest
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-24.04-arm
+          - target: x86_64-apple-darwin
+            os: macos-latest
+          - target: aarch64-apple-darwin
+            os: macos-latest
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v6
+      - name: Check that the tag names this version
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: bash
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "The tag $GITHUB_REF_NAME does not match version $version in Cargo.toml."
+            exit 1
+          fi
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      # On Linux the screen engine is compiled from source with Zig.
+      - if: runner.os == 'Linux'
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.0
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - run: cargo build --release --locked --target ${{ matrix.target }}
+      - name: Name the program after its system
+        shell: bash
+        run: |
+          ext=
+          case "${{ matrix.target }}" in *windows*) ext=.exe ;; esac
+          mkdir dist
+          cp "target/${{ matrix.target }}/release/diptych-core$ext" "dist/diptych-core-${{ matrix.target }}$ext"
+      # Linux programs must run on any distribution, so they carry everything they need.
+      - name: Check that it runs
+        shell: bash
+        run: |
+          file dist/* || true
+          case "${{ matrix.target }}" in
+            *linux*) file dist/* | grep -Eq 'statically linked|static-pie linked' ;;
+          esac
+          case "${{ matrix.target }}" in
+            x86_64-apple-darwin) ;;
+            *) for f in dist/*; do "./$f" --version; done ;;
+          esac
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}
+          path: dist/
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Write the checksums
+        working-directory: dist
+        run: |
+          sha256sum diptych-core-* > SHA256SUMS
+          cat SHA256SUMS
+      - uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: dist/diptych-core-*
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --verify-tag \
+            --title "diptych-core ${GITHUB_REF_NAME#v}" \
+            --notes "Download diptych-core for your system below, and check it against SHA256SUMS. \`diptych-core machine add\` downloads the right one for your servers on its own."
