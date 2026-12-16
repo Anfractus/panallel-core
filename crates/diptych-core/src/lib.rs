@@ -9,6 +9,8 @@
 //! - the **command line** talks to the server and starts it when needed.
 
 pub mod client;
+pub mod commands;
+pub mod files;
 pub mod frame;
 pub mod holder;
 pub mod ipc;

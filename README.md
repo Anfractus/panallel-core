@@ -8,7 +8,7 @@ It draws nothing on its own. Diptych and any other client connect to it through 
 
 diptych-core is built by [Anfractus](https://github.com/Anfractus).
 
-> **Status:** early preview. Persistent terminals, status reports, terminals that come back after a reboot and terminals on your own servers over SSH work today on Windows, macOS and Linux; files are next. Star or watch the repository to follow along.
+> **Status:** early preview. Persistent terminals, status reports, terminals that come back after a reboot, terminals on your own servers over SSH, and commands and files on every machine work today on Windows, macOS and Linux; watching folders is next. Star or watch the repository to follow along.
 
 ## Highlights
 
@@ -20,7 +20,7 @@ diptych-core is built by [Anfractus](https://github.com/Anfractus).
 - **Your workspace, everywhere.** Clients can keep their own layout on each machine, so you find the same tabs and splits from any computer.
 - **Status at a glance.** Programs can report whether they are working, done, waiting for you or failed, and how to reopen themselves after a reboot, using open terminal escape sequences (OSC 7501 and OSC 7577).
 - **A real API.** JSON-RPC over a named pipe on Windows and a Unix socket on macOS and Linux, with a published JSON Schema so clients in any language stay in sync.
-- **Private and local.** Only your user account can connect. Terminal input and output are never written to logs.
+- **Private and local.** Only your user account can connect. Terminal input and output, command output and file contents are never written to logs.
 - **First-class on Windows, macOS and Linux.**
 
 ## Install

@@ -98,7 +98,7 @@ Each message is one line of JSON-RPC 2.0, ended by `\n`. Requests without an
 
 ```json
 {"jsonrpc":"2.0","id":1,"method":"hello","params":{"client":"my-tool"}}
-{"jsonrpc":"2.0","id":1,"result":{"protocol":1,"version":"0.1.0","pid":4242,"features":["attach","labels","status","events","resume"]}}
+{"jsonrpc":"2.0","id":1,"result":{"protocol":1,"version":"0.1.0","pid":4242,"features":["attach","labels","status","events","resume","commands","files"]}}
 ```
 
 **Compatibility rule.** Within a protocol generation, fields are only added,
@@ -121,6 +121,11 @@ not know. A breaking change starts a new generation.
 | `terminal.resume` | `id`, `shell?` | terminal |
 | `events.subscribe` | none | `{}`, then events |
 | `server.stop` | `all?`, `keep?` | `{}` |
+| `command.run` | `argv`, `cwd?`, `env?`, `input?`, `timeout_ms?`, `max_output?`, `encoding?` | `exit_code`, `timed_out`, `stdout`, `stderr`, `stdout_truncated`, `stderr_truncated` |
+| `file.read` | `path`, `offset?`, `length?`, `encoding?` | `content`, `read`, `size`, `modified` |
+| `file.write` | `path`, `content`, `encoding?`, `create_folders?`, `create_new?`, `if_modified?` | file |
+| `file.list` | `path` | `entries`, `truncated` |
+| `file.stat` | `path` | file |
 
 Without `argv`, `terminal.start` runs the user's shell. Without `cwd` it starts in
 the user's home folder. `env`, when given, is the program's whole environment.
@@ -163,6 +168,76 @@ next server picks them up with their screens. With `all: true` every program
 ends as well, and the terminals are forgotten; with `keep: true` too, they come
 back the next time the server starts, as after a restart of the computer (see
 [Coming back after a restart](#coming-back-after-a-restart)).
+
+## Running commands
+
+`command.run` runs a program outside any terminal and answers when it ends,
+for work such as `git status` behind a file tree. `argv` is the program and
+its arguments, run directly, never through a shell. Without `cwd` it runs in
+the user's home folder, and a relative `cwd` starts there too. `env` adds to
+the server's environment instead of replacing it; the program also gets
+`DIPTYCH_CORE_HOME`, but never `DIPTYCH_CORE_TERMINAL_ID` or `OSC7577_TOKEN`, as it
+runs in no terminal. `input` is written to the
+program's standard input, which is then closed; without it the program reads
+nothing.
+
+```json
+{"jsonrpc":"2.0","id":7,"method":"command.run","params":{"argv":["git","status","--porcelain"],"cwd":"code/web"}}
+{"jsonrpc":"2.0","id":7,"result":{"exit_code":0,"timed_out":false,"stdout":" M README.md\n","stderr":"","stdout_truncated":false,"stderr_truncated":false}}
+```
+
+- `timeout_ms` defaults to 60000 and is at most 3600000. A program still running
+  then is ended, with the programs it started on macOS and Linux;
+  `timed_out` is `true` and `exit_code` is left out.
+- `max_output` caps each of `stdout` and `stderr`, in bytes: 1 MiB by default,
+  8 MiB at most. The rest is read and dropped, and `stdout_truncated` or
+  `stderr_truncated` says so.
+- `encoding` is `utf8` (the default; bytes that are not UTF-8 become U+FFFD)
+  or `base64`.
+- `exit_code` is also left out when a signal ended the program.
+- Output that programs left running still write after the program ends is
+  collected for two more seconds, then the answer is sent.
+
+A program that cannot start, or a `cwd` that is not a folder, is error -32003.
+Requests on one connection are answered in order, so a long command holds the
+ones after it: use another connection for those.
+
+## Files
+
+Paths are absolute, or relative to the home folder of the account the server
+runs as, so a client can name files on another machine without knowing where
+its home is. A **file** looks like this:
+
+```json
+{"kind": "file", "size": 1832, "modified": 1765720000000}
+```
+
+`kind` is `file`, `folder`, `link` or `other`; a `link` also has `target`,
+where it points. `modified` is in milliseconds since 1970, left out when the
+system does not know it.
+
+- `file.read` returns up to `length` bytes from `offset` (both default to the
+  start and to 4 MiB, the most one read returns). `read` is how many bytes of
+  the file `content` holds, so the next part starts at `offset + read`; `size`
+  is the whole file's. With `encoding: "utf8"` (the default) a character cut
+  by the end of the part is left for the next one, and a file that is not UTF-8
+  text is error -32005: read it with `encoding: "base64"`.
+- `file.write` replaces the whole file in one step: the content is written
+  beside it, then moved over it, so readers see the old file or the new one,
+  never part of either. Writing through a link changes the file it points to.
+  `create_folders: true` makes the missing folders; without it a missing folder
+  is error -32001. `create_new: true` refuses a file that exists, and
+  `if_modified` refuses one whose `modified` is not this value, both with
+  error -32006: send the `modified` of the last read to avoid writing over
+  someone else's change.
+- `file.list` lists a folder, sorted by name; each entry is a file with its
+  `name`. At most 20000 entries are listed, and `truncated` says when there
+  were more.
+- `file.stat` describes a path without following a link.
+
+Something missing is error -32001, and a path that cannot be read or written,
+such as a folder given to `file.read` or a file the account may not open, is
+error -32007. Contents are never written to logs.
 
 ## Attaching
 
@@ -330,7 +405,10 @@ Errors use JSON-RPC error objects:
 | -32601 | Unknown method |
 | -32602 | Invalid params |
 | -32603 | Internal error |
-| -32001 | No terminal has this id |
+| -32001 | No terminal has this id, or nothing is at this path |
 | -32002 | The terminal's program has ended |
 | -32003 | The program could not be started |
 | -32004 | The terminal is not waiting to run again |
+| -32005 | The file is not UTF-8 text |
+| -32006 | The file changed, or already exists |
+| -32007 | The file or folder cannot be read or written |

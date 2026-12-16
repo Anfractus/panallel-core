@@ -158,11 +158,35 @@ fn machines_run_terminals_over_ssh() {
         r#"{{"jsonrpc":"2.0","id":1,"method":"terminal.list","params":{{}}}}"#
     )
     .unwrap();
+    let mut output = BufReader::new(app.stdout.take().unwrap());
     let mut answer = String::new();
-    BufReader::new(app.stdout.take().unwrap())
-        .read_line(&mut answer)
-        .unwrap();
+    output.read_line(&mut answer).unwrap();
     assert!(answer.contains(&format!(r#""id":"{id}""#)), "{answer}");
+
+    // Files and commands there go the same way.
+    let file = format!("{}/notes/hello.txt", s.folder());
+    let requests = [
+        (
+            "file.write",
+            serde_json::json!({"path": file, "content": "over ssh", "create_folders": true}),
+        ),
+        ("file.read", serde_json::json!({"path": file})),
+        ("command.run", serde_json::json!({"argv": ["cat", file]})),
+    ];
+    for (n, (method, params)) in requests.into_iter().enumerate() {
+        let request =
+            serde_json::json!({"jsonrpc": "2.0", "id": n + 2, "method": method, "params": params});
+        writeln!(input, "{request}").unwrap();
+        let mut answer = String::new();
+        output.read_line(&mut answer).unwrap();
+        let answer: serde_json::Value = serde_json::from_str(&answer).unwrap();
+        let result = &answer["result"];
+        match method {
+            "file.write" => assert_eq!(result["size"], 8, "{answer}"),
+            "file.read" => assert_eq!(result["content"], "over ssh", "{answer}"),
+            _ => assert_eq!(result["stdout"], "over ssh", "{answer}"),
+        }
+    }
     drop(input);
     assert!(app.wait().unwrap().success());
 

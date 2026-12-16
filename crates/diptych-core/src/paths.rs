@@ -7,6 +7,8 @@ use anyhow::{Context, Result, bail};
 
 /// Overrides the state folder. Tests use it to run isolated servers.
 pub const HOME_ENV: &str = "DIPTYCH_CORE_HOME";
+/// Tells a program in a terminal which terminal it is in.
+pub const TERMINAL_ID_ENV: &str = "DIPTYCH_CORE_TERMINAL_ID";
 
 #[derive(Clone, Debug)]
 pub struct Paths {

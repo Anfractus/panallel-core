@@ -12,9 +12,11 @@ use diptych_core::ipc::BoxStream;
 use diptych_core::mux;
 use diptych_core::paths::Paths;
 use diptych_core::protocol::{
-    AttachParams, BlockedKind, Empty, Event, ExitEvent, IdParams, ListParams, ListResult,
-    ProgramState, ReadParams, ReadResult, ResizeParams, ResumeParams, RpcError, StartParams,
-    TerminalInfo, TerminalStatus, WriteParams, attach, error as code,
+    AttachParams, BlockedKind, Empty, Encoding, Event, ExitEvent, FileInfo, FileKind,
+    FileReadParams, FileReadResult, FileWriteParams, FolderList, IdParams, ListParams, ListResult,
+    PathParams, ProgramState, ReadParams, ReadResult, ResizeParams, ResumeParams, RpcError,
+    RunParams, RunResult, StartParams, TerminalInfo, TerminalStatus, WriteParams, attach,
+    error as code,
 };
 use tokio::io::{BufReader, ReadHalf, WriteHalf};
 
@@ -49,6 +51,8 @@ impl Env {
             .args(args)
             .env("DIPTYCH_CORE_HOME", &self.paths.home)
             .env("OSC7577_TOKEN", OUTER_TOKEN)
+            // As if started from a terminal: no program may take this for its own.
+            .env("DIPTYCH_CORE_TERMINAL_ID", "99")
             // Test machines often run as administrator.
             .env("DIPTYCH_CORE_RESUME_ELEVATED", "1")
             .output()
@@ -1235,4 +1239,366 @@ fn connect_mux_carries_several_connections() {
     // The end of the input ends everything.
     mux.stdin = None;
     assert!(wait_child(&mut mux.child).success());
+}
+
+async fn run(client: &mut Client, params: RunParams) -> anyhow::Result<RunResult> {
+    client.call("command.run", params).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn commands_run_and_report() {
+    let env = Env::without_server();
+    let mut client = env.start_and_connect().await;
+    assert!(client.hello.features.iter().any(|f| f == "commands"));
+
+    // Input goes in; output and the exit code come back.
+    let r = run(
+        &mut client,
+        RunParams {
+            argv: test_program(),
+            input: Some(format!(
+                "hello\nenv DIPTYCH_RUN_TEST\nenv DIPTYCH_CORE_TERMINAL_ID\nenv DIPTYCH_CORE_HOME\ntoken-is {OUTER_TOKEN}\nexit 7\n"
+            )),
+            env: Some(BTreeMap::from([("DIPTYCH_RUN_TEST".into(), "yes".into())])),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(r.exit_code, Some(7), "{r:?}");
+    assert!(!r.timed_out);
+    assert!(r.stdout.contains("ğüşİ 🙂 日本"), "{r:?}");
+    assert!(r.stdout.contains("echo: hello"), "{r:?}");
+    assert!(r.stdout.contains("env DIPTYCH_RUN_TEST=yes"), "{r:?}");
+    // It runs in no terminal, reaches this server, and gets no resume token.
+    assert!(
+        r.stdout.contains("env DIPTYCH_CORE_TERMINAL_ID=\n"),
+        "{r:?}"
+    );
+    let core_home = format!("env DIPTYCH_CORE_HOME={}\n", env.paths.home.display());
+    assert!(r.stdout.contains(&core_home), "{r:?}");
+    assert!(r.stdout.contains("token none"), "{r:?}");
+    assert!(!r.stdout_truncated && !r.stderr_truncated);
+
+    // Output past the limit is cut, and says so.
+    let r = run(
+        &mut client,
+        RunParams {
+            argv: test_program(),
+            input: Some("exit 0\n".into()),
+            max_output: Some(5),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(r.stdout, "ready");
+    assert!(r.stdout_truncated);
+
+    // Output that is not text comes back as base64 when asked.
+    let r = run(
+        &mut client,
+        RunParams {
+            argv: test_program(),
+            input: Some("exit 0\n".into()),
+            encoding: Some(Encoding::Base64),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let bytes =
+        base64::Engine::decode(&base64::engine::general_purpose::STANDARD, &r.stdout).unwrap();
+    assert!(bytes.starts_with(b"ready "), "{r:?}");
+
+    // Programs run in the folder given.
+    let folder = env.dir.path().join("work");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("marker-file.txt"), "").unwrap();
+    let list: Vec<String> = if cfg!(windows) {
+        vec!["cmd".into(), "/c".into(), "dir /b".into()]
+    } else {
+        vec!["ls".into()]
+    };
+    let r = run(
+        &mut client,
+        RunParams {
+            argv: list,
+            cwd: Some(folder.to_string_lossy().into_owned()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(r.exit_code, Some(0), "{r:?}");
+    assert!(r.stdout.contains("marker-file.txt"), "{r:?}");
+
+    // What cannot start is an error, not a result.
+    for params in [
+        RunParams {
+            argv: vec!["diptych-no-such-program".into()],
+            ..Default::default()
+        },
+        RunParams {
+            argv: test_program(),
+            cwd: Some(folder.join("missing").to_string_lossy().into_owned()),
+            ..Default::default()
+        },
+    ] {
+        let err = run(&mut client, params).await.unwrap_err();
+        assert_eq!(rpc_code(err), code::START_FAILED);
+    }
+    let err = run(&mut client, RunParams::default()).await.unwrap_err();
+    assert_eq!(rpc_code(err), code::INVALID_PARAMS);
+
+    // A program that runs too long is ended.
+    let slow: Vec<String> = if cfg!(windows) {
+        ["ping", "-n", "30", "127.0.0.1"].map(String::from).to_vec()
+    } else {
+        ["sleep", "30"].map(String::from).to_vec()
+    };
+    let started = Instant::now();
+    let r = run(
+        &mut client,
+        RunParams {
+            argv: slow,
+            timeout_ms: Some(500),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert!(r.timed_out, "{r:?}");
+    assert_eq!(r.exit_code, None);
+    assert!(started.elapsed() < Duration::from_secs(10));
+
+    // A program it leaves behind holding the output does not hold the answer.
+    #[cfg(unix)]
+    {
+        let started = Instant::now();
+        let r = run(
+            &mut client,
+            RunParams {
+                argv: ["sh", "-c", "echo left; sleep 20 &"]
+                    .map(String::from)
+                    .to_vec(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(r.exit_code, Some(0), "{r:?}");
+        assert!(r.stdout.contains("left"), "{r:?}");
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    // The connection still serves other requests.
+    let _: ListResult = client
+        .call("terminal.list", ListParams::default())
+        .await
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn files_are_read_written_and_listed() {
+    let env = Env::without_server();
+    let mut client = env.start_and_connect().await;
+    assert!(client.hello.features.iter().any(|f| f == "files"));
+    let root = env.dir.path().join("files");
+    let path = |name: &str| root.join(name).to_string_lossy().into_owned();
+    let text = "first ğ 🙂\n";
+
+    // Folders are made only when asked.
+    let write = |name: &str, content: &str| FileWriteParams {
+        path: path(name),
+        content: content.into(),
+        ..Default::default()
+    };
+    let err = client
+        .call::<_, FileInfo>("file.write", write("a/b.txt", text))
+        .await
+        .unwrap_err();
+    assert_eq!(rpc_code(err), code::NOT_FOUND);
+    let info: FileInfo = client
+        .call(
+            "file.write",
+            FileWriteParams {
+                create_folders: Some(true),
+                ..write("a/b.txt", text)
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(info.kind, FileKind::File);
+    assert_eq!(info.size, text.len() as u64);
+    assert_eq!(std::fs::read_to_string(root.join("a/b.txt")).unwrap(), text);
+
+    let read = |name: &str| FileReadParams {
+        path: path(name),
+        ..Default::default()
+    };
+    let r: FileReadResult = client.call("file.read", read("a/b.txt")).await.unwrap();
+    assert_eq!(r.content, text);
+    assert_eq!(r.size, text.len() as u64);
+    assert_eq!(r.modified, info.modified);
+
+    // Part of a file, never half a character.
+    let r: FileReadResult = client
+        .call(
+            "file.read",
+            FileReadParams {
+                offset: Some(6),
+                length: Some(4),
+                ..read("a/b.txt")
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.content, "ğ ");
+    assert_eq!(r.read, 3);
+
+    // A write over a file that changed since it was read is refused.
+    let err = client
+        .call::<_, FileInfo>(
+            "file.write",
+            FileWriteParams {
+                if_modified: Some(info.modified.unwrap() - 1),
+                ..write("a/b.txt", "lost")
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(rpc_code(err), code::CHANGED);
+    let _: FileInfo = client
+        .call(
+            "file.write",
+            FileWriteParams {
+                if_modified: info.modified,
+                ..write("a/b.txt", "second")
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(root.join("a/b.txt")).unwrap(),
+        "second"
+    );
+    let new = |name: &str| FileWriteParams {
+        create_new: Some(true),
+        ..write(name, "new")
+    };
+    let err = client
+        .call::<_, FileInfo>("file.write", new("a/b.txt"))
+        .await
+        .unwrap_err();
+    assert_eq!(rpc_code(err), code::CHANGED);
+    let _: FileInfo = client.call("file.write", new("a/new.txt")).await.unwrap();
+
+    // Bytes that are not text go both ways as base64.
+    let bytes = [0u8, 159, 146, 150, 255];
+    let encoded = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, bytes);
+    let _: FileInfo = client
+        .call(
+            "file.write",
+            FileWriteParams {
+                encoding: Some(Encoding::Base64),
+                ..write("a/bin.dat", &encoded)
+            },
+        )
+        .await
+        .unwrap();
+    let err = client
+        .call::<_, FileReadResult>("file.read", read("a/bin.dat"))
+        .await
+        .unwrap_err();
+    assert_eq!(rpc_code(err), code::NOT_TEXT);
+    let r: FileReadResult = client
+        .call(
+            "file.read",
+            FileReadParams {
+                encoding: Some(Encoding::Base64),
+                ..read("a/bin.dat")
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.content, encoded);
+
+    // Lists are sorted and hold no half-written files.
+    let list: FolderList = client
+        .call("file.list", PathParams { path: path("a") })
+        .await
+        .unwrap();
+    let names: Vec<&str> = list.entries.iter().map(|e| e.name.as_str()).collect();
+    assert_eq!(names, ["b.txt", "bin.dat", "new.txt"]);
+    assert!(!list.truncated);
+    assert_eq!(list.entries[0].info.size, 6);
+    let list: FolderList = client
+        .call("file.list", PathParams { path: path("") })
+        .await
+        .unwrap();
+    assert_eq!(list.entries.len(), 1);
+    assert_eq!(list.entries[0].info.kind, FileKind::Folder);
+
+    let stat = |name: &str| PathParams { path: path(name) };
+    let info: FileInfo = client.call("file.stat", stat("a")).await.unwrap();
+    assert_eq!(info.kind, FileKind::Folder);
+
+    // Relative paths start at the home folder.
+    let info: FileInfo = client
+        .call("file.stat", PathParams { path: ".".into() })
+        .await
+        .unwrap();
+    assert_eq!(info.kind, FileKind::Folder);
+
+    #[cfg(unix)]
+    {
+        // A link stays a link; writing through it changes its file.
+        std::os::unix::fs::symlink(root.join("a/b.txt"), root.join("link")).unwrap();
+        let info: FileInfo = client.call("file.stat", stat("link")).await.unwrap();
+        assert_eq!(info.kind, FileKind::Link);
+        assert_eq!(info.target.as_deref(), Some(path("a/b.txt").as_str()));
+        let _: FileInfo = client
+            .call("file.write", write("link", "through"))
+            .await
+            .unwrap();
+        let info: FileInfo = client.call("file.stat", stat("link")).await.unwrap();
+        assert_eq!(info.kind, FileKind::Link);
+        assert_eq!(
+            std::fs::read_to_string(root.join("a/b.txt")).unwrap(),
+            "through"
+        );
+    }
+
+    // What is not there, or not a file, is an error.
+    let err = client
+        .call::<_, FileInfo>("file.stat", stat("missing"))
+        .await
+        .unwrap_err();
+    assert_eq!(rpc_code(err), code::NOT_FOUND);
+    let err = client
+        .call::<_, FileReadResult>("file.read", read("missing"))
+        .await
+        .unwrap_err();
+    assert_eq!(rpc_code(err), code::NOT_FOUND);
+    let err = client
+        .call::<_, FileReadResult>("file.read", read("a"))
+        .await
+        .unwrap_err();
+    assert_eq!(rpc_code(err), code::FILE_FAILED);
+    let err = client
+        .call::<_, FolderList>("file.list", stat("a/b.txt"))
+        .await
+        .unwrap_err();
+    assert_eq!(rpc_code(err), code::FILE_FAILED);
+    let err = client
+        .call::<_, FileInfo>(
+            "file.stat",
+            PathParams {
+                path: String::new(),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(rpc_code(err), code::INVALID_PARAMS);
 }

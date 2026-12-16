@@ -29,13 +29,15 @@ use crate::ipc::{self, BoxStream};
 use crate::paths::Paths;
 use crate::platform;
 use crate::protocol::{
-    AttachParams, Empty, Event, ExitEvent, HelloResult, IdParams, ListParams, ListResult, PROTOCOL,
-    ReadParams, Request, ResizeParams, Response, ResumeInfo, ResumeParams, RpcError, StartParams,
-    StopParams, SubscribeParams, TerminalInfo, TerminalStatus, WriteParams, attach, error as code,
+    AttachParams, Empty, Event, ExitEvent, FileReadParams, FileWriteParams, HelloResult, IdParams,
+    ListParams, ListResult, PROTOCOL, PathParams, ReadParams, Request, ResizeParams, Response,
+    ResumeInfo, ResumeParams, RpcError, RunParams, StartParams, StopParams, SubscribeParams,
+    TerminalInfo, TerminalStatus, WriteParams, attach, error as code,
 };
 use crate::restore::{self, Record, Saved};
 use crate::resume::{self, Token, Verdict};
 use crate::screen::{AttachMsg, Change, Hooks, Notify, OnResume, Respond, Screen};
+use crate::{commands, files};
 
 const DEFAULT_COLS: u16 = 80;
 const DEFAULT_ROWS: u16 = 24;
@@ -343,6 +345,15 @@ fn parse<T: DeserializeOwned>(params: Value) -> RpcResult<T> {
 
 fn to_value<T: Serialize>(value: T) -> RpcResult<Value> {
     serde_json::to_value(value).map_err(|e| RpcError::new(code::INTERNAL, e.to_string()))
+}
+
+/// Runs file work away from the async threads, with the home folder at hand.
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce(Option<&std::path::Path>) -> RpcResult<T> + Send + 'static,
+) -> RpcResult<T> {
+    tokio::task::spawn_blocking(move || work(platform::home_dir().as_deref()))
+        .await
+        .map_err(|e| RpcError::new(code::INTERNAL, e.to_string()))?
 }
 
 fn parse_id(id: &str) -> RpcResult<u32> {
@@ -667,9 +678,11 @@ impl Core {
                 protocol: PROTOCOL,
                 version: crate::VERSION.to_owned(),
                 pid: std::process::id(),
-                features: ["attach", "labels", "status", "events", "resume"]
-                    .map(str::to_owned)
-                    .to_vec(),
+                features: [
+                    "attach", "labels", "status", "events", "resume", "commands", "files",
+                ]
+                .map(str::to_owned)
+                .to_vec(),
             }),
             "terminal.start" => to_value(self.start(parse(params)?).await?),
             "terminal.list" => {
@@ -719,6 +732,41 @@ impl Core {
                 to_value(Empty {})
             }
             "terminal.resume" => to_value(self.resume(parse(params)?).await?),
+            "command.run" => {
+                let params: RunParams = parse(params)?;
+                let home = platform::home_dir();
+                to_value(commands::run(params, home.as_deref(), &self.paths.home).await?)
+            }
+            "file.read" => {
+                let params: FileReadParams = parse(params)?;
+                to_value(
+                    blocking(move |home| {
+                        files::read(&files::resolve(&params.path, home)?, &params)
+                    })
+                    .await?,
+                )
+            }
+            "file.write" => {
+                let params: FileWriteParams = parse(params)?;
+                to_value(
+                    blocking(move |home| {
+                        files::write(&files::resolve(&params.path, home)?, &params)
+                    })
+                    .await?,
+                )
+            }
+            "file.list" => {
+                let params: PathParams = parse(params)?;
+                to_value(
+                    blocking(move |home| files::list(&files::resolve(&params.path, home)?)).await?,
+                )
+            }
+            "file.stat" => {
+                let params: PathParams = parse(params)?;
+                to_value(
+                    blocking(move |home| files::stat(&files::resolve(&params.path, home)?)).await?,
+                )
+            }
             "server.stop" => {
                 let params: StopParams = parse(params)?;
                 let all = params.all.unwrap_or(false);

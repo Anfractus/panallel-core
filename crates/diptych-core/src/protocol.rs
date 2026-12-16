@@ -34,7 +34,7 @@ pub mod error {
     pub const METHOD_NOT_FOUND: i64 = -32601;
     pub const INVALID_PARAMS: i64 = -32602;
     pub const INTERNAL: i64 = -32603;
-    /// No terminal has the given id.
+    /// No terminal has the given id, or nothing is at the given path.
     pub const NOT_FOUND: i64 = -32001;
     /// The terminal's program has ended.
     pub const NOT_RUNNING: i64 = -32002;
@@ -42,6 +42,12 @@ pub mod error {
     pub const START_FAILED: i64 = -32003;
     /// The terminal is not waiting to run again.
     pub const NOT_WAITING: i64 = -32004;
+    /// The file is not UTF-8 text; read it as base64.
+    pub const NOT_TEXT: i64 = -32005;
+    /// The file changed, or appeared, since the caller last looked.
+    pub const CHANGED: i64 = -32006;
+    /// A file or folder could not be read or written.
+    pub const FILE_FAILED: i64 = -32007;
 }
 
 #[derive(Debug, Deserialize)]
@@ -373,6 +379,159 @@ pub struct ExitEvent {
     pub exit_code: Option<i32>,
 }
 
+/// How bytes travel inside JSON strings.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Encoding {
+    /// Text in UTF-8.
+    #[default]
+    Utf8,
+    /// Any bytes, in standard base64.
+    Base64,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize, JsonSchema)]
+pub struct RunParams {
+    /// The program, then its arguments, each passed to it unchanged: no shell
+    /// reads them.
+    pub argv: Vec<String>,
+    /// The folder to run in: absolute, or relative to the home folder.
+    /// Defaults to the home folder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    /// Variables added to the server's environment for this program.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env: Option<BTreeMap<String, String>>,
+    /// Text for the program's standard input, which is closed after it.
+    /// Without it the program reads nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input: Option<String>,
+    /// Milliseconds the program may run before it is ended. Default 60000,
+    /// at most 3600000.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+    /// Bytes kept of each output. Default 1048576, at most 8388608.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_output: Option<u64>,
+    /// How `stdout` and `stderr` are returned. With `utf8` (the default),
+    /// bytes that are not UTF-8 become U+FFFD.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encoding: Option<Encoding>,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub struct RunResult {
+    /// The exit code, when the program exited by itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    /// The program ran out of time and was ended.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub timed_out: bool,
+    pub stdout: String,
+    pub stderr: String,
+    /// Output past `max_output` was left out.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stdout_truncated: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stderr_truncated: bool,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize, JsonSchema)]
+pub struct PathParams {
+    /// An absolute path, or one relative to the home folder.
+    pub path: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum FileKind {
+    File,
+    Folder,
+    /// A symbolic link (or, on Windows, a junction), not followed.
+    Link,
+    Other,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct FileInfo {
+    pub kind: FileKind,
+    /// Size in bytes.
+    pub size: u64,
+    /// Last change, in milliseconds since the Unix epoch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modified: Option<u64>,
+    /// Where a link points.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct FileEntry {
+    pub name: String,
+    #[serde(flatten)]
+    pub info: FileInfo,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub struct FolderList {
+    /// The folder's entries, sorted by name.
+    pub entries: Vec<FileEntry>,
+    /// The folder has more entries than were listed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize, JsonSchema)]
+pub struct FileReadParams {
+    /// An absolute path, or one relative to the home folder. Links are followed.
+    pub path: String,
+    /// Where to start, in bytes. Default 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset: Option<u64>,
+    /// How many bytes to read. Default and most 4194304.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub length: Option<u64>,
+    /// `utf8` (the default) fails with a `NOT_TEXT` error on a file that is
+    /// not UTF-8 text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encoding: Option<Encoding>,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub struct FileReadResult {
+    pub content: String,
+    /// How many bytes of the file `content` holds, from `offset`. With `utf8`
+    /// it can be a few less than asked for, so no character is cut in two;
+    /// the next read starts at `offset + read`.
+    pub read: u64,
+    /// The whole file's size in bytes.
+    pub size: u64,
+    /// Last change, in milliseconds since the Unix epoch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modified: Option<u64>,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize, JsonSchema)]
+pub struct FileWriteParams {
+    /// An absolute path, or one relative to the home folder. A link is
+    /// followed, and the file it points to is written.
+    pub path: String,
+    /// The file's whole new content.
+    pub content: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encoding: Option<Encoding>,
+    /// Create missing folders on the way.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub create_folders: Option<bool>,
+    /// Write only if no file is there yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub create_new: Option<bool>,
+    /// Write only if the file's last change is still this one, as
+    /// `file.read` or `file.stat` gave it. Otherwise fails with `CHANGED`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub if_modified: Option<u64>,
+}
+
 /// The API's JSON Schema: every method with its params and result.
 pub fn schema() -> Value {
     fn method<P: JsonSchema, R: JsonSchema>(description: &str) -> Value {
@@ -396,6 +555,11 @@ pub fn schema() -> Value {
             "terminal.kill": method::<IdParams, Empty>("End a terminal's program and forget the terminal."),
             "terminal.attach": method::<AttachParams, TerminalInfo>("Stream a terminal. After the result the connection carries binary frames."),
             "terminal.resume": method::<ResumeParams, TerminalInfo>("Run a waiting terminal's command again, or the user's shell in its place."),
+            "command.run": method::<RunParams, RunResult>("Run a program outside any terminal and return its output and exit code."),
+            "file.read": method::<FileReadParams, FileReadResult>("Read part or all of a file."),
+            "file.write": method::<FileWriteParams, FileInfo>("Replace a file's content in one step."),
+            "file.list": method::<PathParams, FolderList>("List a folder."),
+            "file.stat": method::<PathParams, FileInfo>("Describe a file, folder or link, without following a link."),
             "events.subscribe": method::<SubscribeParams, Empty>("Receive events. After the result the connection carries `event` notifications."),
             "server.stop": method::<StopParams, Empty>("Stop the server. Terminals keep running unless `all` is set; with `keep` too, they come back the next time it starts."),
         },
