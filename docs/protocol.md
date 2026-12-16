@@ -124,7 +124,7 @@ not know. A breaking change starts a new generation.
 | `command.run` | `argv`, `cwd?`, `env?`, `input?`, `timeout_ms?`, `max_output?`, `encoding?` | `exit_code`, `timed_out`, `stdout`, `stderr`, `stdout_truncated`, `stderr_truncated` |
 | `file.read` | `path`, `offset?`, `length?`, `encoding?` | `content`, `read`, `size`, `modified` |
 | `file.write` | `path`, `content`, `encoding?`, `create_folders?`, `create_new?`, `if_modified?` | file |
-| `file.list` | `path` | `entries`, `truncated` |
+| `file.list` | `path` | `path`, `entries`, `truncated` |
 | `file.stat` | `path` | file |
 | `file.watch` | `paths`, `recursive?` | `paths`, then changes |
 
@@ -232,7 +232,8 @@ system does not know it.
   error -32006: send the `modified` of the last read to avoid writing over
   someone else's change.
 - `file.list` lists a folder, sorted by name; each entry is a file with its
-  `name`. At most 20000 entries are listed, and `truncated` says when there
+  `name`. `path` is the folder listed, absolute and without `.` parts, so
+  listing `.` tells where the home folder is. At most 20000 entries are listed, and `truncated` says when there
   were more.
 - `file.stat` describes a path without following a link.
 

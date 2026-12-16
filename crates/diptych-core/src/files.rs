@@ -202,7 +202,11 @@ pub fn list(path: &Path) -> Result<FolderList, RpcError> {
         });
     }
     entries.sort_by(|a, b| a.name.cmp(&b.name));
-    Ok(FolderList { entries, truncated })
+    Ok(FolderList {
+        path: path.to_string_lossy().into_owned(),
+        entries,
+        truncated,
+    })
 }
 
 /// Describes a file, folder or link, without following a link.

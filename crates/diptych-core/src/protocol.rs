@@ -474,6 +474,9 @@ pub struct FileEntry {
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 pub struct FolderList {
+    /// The folder listed: absolute, without `.` parts. Listing `.` tells where
+    /// the home folder is.
+    pub path: String,
     /// The folder's entries, sorted by name.
     pub entries: Vec<FileEntry>,
     /// The folder has more entries than were listed.

@@ -1539,6 +1539,16 @@ async fn files_are_read_written_and_listed() {
         .unwrap();
     assert_eq!(list.entries.len(), 1);
     assert_eq!(list.entries[0].info.kind, FileKind::Folder);
+    assert_eq!(std::path::Path::new(&list.path), root);
+    // Listing `.` tells where the home folder is.
+    let list: FolderList = client
+        .call("file.list", PathParams { path: ".".into() })
+        .await
+        .unwrap();
+    assert_eq!(
+        std::path::Path::new(&list.path),
+        diptych_core::platform::home_dir().unwrap()
+    );
 
     let stat = |name: &str| PathParams { path: path(name) };
     let info: FileInfo = client.call("file.stat", stat("a")).await.unwrap();

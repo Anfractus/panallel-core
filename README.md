@@ -8,7 +8,7 @@ It draws nothing on its own. Diptych and any other client connect to it through 
 
 diptych-core is built by [Anfractus](https://github.com/Anfractus).
 
-> **Status:** early preview. Persistent terminals, status reports, terminals that come back after a reboot, terminals on your own servers over SSH, and commands, files and folder watching on every machine work today on Windows, macOS and Linux; file trees and diffs in Diptych are next. Star or watch the repository to follow along.
+> **Status:** early preview. Persistent terminals, status reports, terminals that come back after a reboot, terminals on your own servers over SSH, and commands, files and folder watching on every machine work today on Windows, macOS and Linux. Diptych browses files with them, and diffs are next. Star or watch the repository to follow along.
 
 ## Highlights
 
