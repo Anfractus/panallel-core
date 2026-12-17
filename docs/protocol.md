@@ -98,7 +98,7 @@ Each message is one line of JSON-RPC 2.0, ended by `\n`. Requests without an
 
 ```json
 {"jsonrpc":"2.0","id":1,"method":"hello","params":{"client":"my-tool"}}
-{"jsonrpc":"2.0","id":1,"result":{"protocol":1,"version":"0.1.0","pid":4242,"features":["attach","labels","status","events","resume","commands","files","watch"]}}
+{"jsonrpc":"2.0","id":1,"result":{"protocol":1,"version":"0.1.0","pid":4242,"features":["attach","labels","status","events","resume","commands","files","watch","history"]}}
 ```
 
 **Compatibility rule.** Within a protocol generation, fields are only added,
@@ -117,7 +117,7 @@ not know. A breaking change starts a new generation.
 | `terminal.write` | `id`, `text` | `{}` |
 | `terminal.resize` | `id`, `cols`, `rows` | `{}` |
 | `terminal.kill` | `id` | `{}` |
-| `terminal.attach` | `id`, `cols?`, `rows?` | terminal, then frames |
+| `terminal.attach` | `id`, `cols?`, `rows?`, `history?` | terminal, then frames |
 | `terminal.resume` | `id`, `shell?` | terminal |
 | `events.subscribe` | none | `{}`, then events |
 | `server.stop` | `all?`, `keep?` | `{}` |
@@ -295,7 +295,10 @@ kind: u8 | length: u32, little-endian | payload: length bytes
 
 The first DATA frame draws the whole current screen on a cleared terminal of the
 terminal's size; every later frame continues from there, with nothing missed or
-repeated. Several clients can attach to the same terminal; the last resize wins.
+repeated. With `history`, up to that many lines of scrollback come first in
+that frame, pushed up into the client's own scrollback, so a client can scroll
+back through what the program printed before it attached. Servers that list the
+`history` feature take this field; older ones send the screen alone. Several clients can attach to the same terminal; the last resize wins.
 
 **Queries.** Programs sometimes ask their terminal a question, such as where the
 cursor is, and wait for the answer on their input. The server answers every such

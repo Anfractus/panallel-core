@@ -210,6 +210,10 @@ struct Attached {
 
 impl Attached {
     async fn new(env: &Env, id: &str) -> Self {
+        Self::with_history(env, id, None).await
+    }
+
+    async fn with_history(env: &Env, id: &str, history: Option<u32>) -> Self {
         let mut client = env.client().await;
         let _: TerminalInfo = client
             .call(
@@ -218,6 +222,7 @@ impl Attached {
                     id: id.to_owned(),
                     cols: None,
                     rows: None,
+                    history,
                 },
             )
             .await
@@ -246,6 +251,17 @@ impl Attached {
             }
         }
         None
+    }
+
+    /// The first frame: the screen as it is, drawn for this client.
+    async fn first_frame(&mut self) -> String {
+        let frame = tokio::time::timeout(TIMEOUT, frame::read(&mut self.reader))
+            .await
+            .expect("no first frame")
+            .unwrap()
+            .expect("the server closed the attached connection");
+        assert_eq!(frame.kind, attach::DATA);
+        String::from_utf8_lossy(&frame.payload).into_owned()
     }
 
     async fn wait_exit(&mut self) -> ExitEvent {
@@ -401,6 +417,36 @@ async fn two_clients_share_a_terminal() {
     second.send("exit 3\r").await;
     assert_eq!(first.wait_exit().await.exit_code, Some(3));
     assert_eq!(second.wait_exit().await.exit_code, Some(3));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn attaching_can_bring_the_history() {
+    let env = Env::new();
+    let mut client = env.client().await;
+    assert!(client.hello.features.iter().any(|f| f == "history"));
+    let term = start(&mut client, None).await;
+    wait_for(&mut client, &term.id, "ready").await;
+    // More lines than the screen has rows.
+    let lines: String = (1..=40).map(|i| format!("mark{i:02}\r")).collect();
+    write(&mut client, &term.id, &lines).await;
+    wait_for(&mut client, &term.id, "echo: mark40").await;
+
+    // The screen alone, unless history is asked for.
+    let screen = Attached::new(&env, &term.id).await.first_frame().await;
+    assert!(screen.contains("echo: mark40"));
+    assert!(!screen.contains("echo: mark01"));
+    let all = Attached::with_history(&env, &term.id, Some(10_000))
+        .await
+        .first_frame()
+        .await;
+    assert!(all.contains("echo: mark01") && all.contains("echo: mark40"));
+    assert!(all.find("echo: mark01") < all.find("echo: mark40"));
+    // No more than asked for.
+    let some = Attached::with_history(&env, &term.id, Some(5))
+        .await
+        .first_frame()
+        .await;
+    assert!(!some.contains("echo: mark01") && some.contains("echo: mark40"));
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -701,6 +701,7 @@ impl Core {
                 pid: std::process::id(),
                 features: [
                     "attach", "labels", "status", "events", "resume", "commands", "files", "watch",
+                    "history",
                 ]
                 .map(str::to_owned)
                 .to_vec(),
@@ -1202,7 +1203,9 @@ impl Core {
         }
         let screen = self.screen(id)?;
         let (tx, rx) = mpsc::channel(1024);
-        screen.attach(tx).await;
+        screen
+            .attach(tx, params.history.unwrap_or(0) as usize)
+            .await;
         Ok((id, self.info(id)?, rx))
     }
 

@@ -14,6 +14,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow};
 use ghostty_vt::fmt::{Format, Formatter, FormatterOptions};
+use ghostty_vt::selection::Selection;
+use ghostty_vt::terminal::{Point, PointCoordinate};
 use ghostty_vt::{Event, Terminal, TerminalOptions};
 use tokio::sync::{mpsc, oneshot};
 
@@ -47,6 +49,7 @@ enum Cmd {
     },
     Attach {
         tx: mpsc::Sender<AttachMsg>,
+        history: usize,
         reply: oneshot::Sender<()>,
     },
     Prune,
@@ -197,10 +200,11 @@ impl Screen {
         rx.await.map_err(|_| "the screen is gone".to_owned())?
     }
 
-    /// Subscribes `tx`: it first receives a snapshot of the screen, then live output.
-    pub async fn attach(&self, tx: mpsc::Sender<AttachMsg>) {
+    /// Subscribes `tx`: it first receives a snapshot of the screen, with up to
+    /// `history` lines of scrollback above it, then live output.
+    pub async fn attach(&self, tx: mpsc::Sender<AttachMsg>, history: usize) {
         let (reply, rx) = oneshot::channel();
-        if self.cmds.send(Cmd::Attach { tx, reply }).is_ok() {
+        if self.cmds.send(Cmd::Attach { tx, history, reply }).is_ok() {
             let _ = rx.await;
         }
     }
@@ -276,8 +280,8 @@ impl ScreenThread {
                 } => {
                     let _ = reply.send(self.read(lines, format));
                 }
-                Cmd::Attach { tx, reply } => {
-                    if tx.try_send(AttachMsg::Data(self.snapshot())).is_ok() {
+                Cmd::Attach { tx, history, reply } => {
+                    if tx.try_send(AttachMsg::Data(self.snapshot(history))).is_ok() {
                         match self.exit {
                             Some(code) => {
                                 let _ = tx.try_send(AttachMsg::Exit(code));
@@ -372,8 +376,46 @@ impl ScreenThread {
     }
 
     /// Bytes that draw the current screen on a cleared terminal of the same size.
-    fn snapshot(&self) -> Vec<u8> {
+    /// Up to `history` lines of scrollback come first, pushed up into the
+    /// client's own scrollback, so the screen is drawn from its top row.
+    fn snapshot(&self, history: usize) -> Vec<u8> {
         let mut out = b"\x1b[0m\x1b[H\x1b[2J".to_vec();
+        let cols = self.term.cols().unwrap_or(1).max(1);
+        let rows = self.term.rows().unwrap_or(1).max(1);
+        // A program using the whole screen has no scrollback of its own.
+        let kept = self.term.scrollback_rows().unwrap_or(0);
+        let take = history.min(kept);
+        if take > 0 {
+            let first = Point::History(PointCoordinate {
+                x: 0,
+                y: (kept - take) as u32,
+            });
+            let last = Point::History(PointCoordinate {
+                x: cols - 1,
+                y: (kept - 1) as u32,
+            });
+            let options = FormatterOptions::new()
+                .with_format(Format::Vt)
+                .with_trim(true);
+            if let Some(mut bytes) = self.format_range(first, last, options) {
+                while bytes.ends_with(b"\r\n") {
+                    bytes.truncate(bytes.len() - 2);
+                }
+                out.extend_from_slice(&bytes);
+                // As many new lines as the screen has rows: the history goes above
+                // a blank screen, and the screen is drawn from the top.
+                out.extend_from_slice(b"\x1b[0m");
+                for _ in 0..rows {
+                    out.extend_from_slice(b"\r\n");
+                }
+                out.extend_from_slice(b"\x1b[H");
+            }
+        }
+        let first = Point::Active(PointCoordinate { x: 0, y: 0 });
+        let last = Point::Active(PointCoordinate {
+            x: cols - 1,
+            y: u32::from(rows) - 1,
+        });
         let options = FormatterOptions::new()
             .with_format(Format::Vt)
             .with_trim(true)
@@ -381,10 +423,26 @@ impl ScreenThread {
             .with_scrolling_region(true)
             .with_cursor(true)
             .with_style(true);
-        if let Ok(bytes) = Formatter::new(&self.term, options).and_then(|mut f| f.format_alloc()) {
+        if let Some(bytes) = self.format_range(first, last, options) {
             out.extend_from_slice(&bytes);
         }
         out
+    }
+
+    /// The rows from `first` to `last`, both included, in the given format.
+    fn format_range(
+        &self,
+        first: Point,
+        last: Point,
+        options: FormatterOptions<'_, '_>,
+    ) -> Option<Vec<u8>> {
+        let start = self.term.grid_ref(first).ok()?;
+        let end = self.term.grid_ref(last).ok()?;
+        let range = Selection::new(start, end, false);
+        let bytes = Formatter::new(&self.term, options.with_selection(&range))
+            .and_then(|mut f| f.format_alloc())
+            .ok()?;
+        Some(bytes.to_vec())
     }
 
     fn read(&self, lines: Option<usize>, format: ReadFormat) -> Result<ReadResult, String> {
@@ -562,7 +620,7 @@ mod tests {
     async fn attach_gets_snapshot_then_output() {
         let (s, answers) = screen(20, 3, b"before");
         let (tx, mut rx) = mpsc::channel(16);
-        s.attach(tx).await;
+        s.attach(tx, 0).await;
         let AttachMsg::Data(snapshot) = rx.recv().await.unwrap() else {
             panic!("expected a snapshot");
         };
@@ -577,6 +635,68 @@ mod tests {
         assert_eq!(s.attached(), 1);
         s.exited(Some(3));
         assert!(matches!(rx.recv().await, Some(AttachMsg::Exit(Some(3)))));
+    }
+
+    /// The first frame an attaching client gets.
+    async fn snapshot_of(s: &Screen, history: usize) -> Vec<u8> {
+        let (tx, mut rx) = mpsc::channel(16);
+        s.attach(tx, history).await;
+        match rx.recv().await {
+            Some(AttachMsg::Data(bytes)) => bytes,
+            _ => panic!("expected a snapshot"),
+        }
+    }
+
+    #[tokio::test]
+    async fn snapshots_bring_the_history_asked_for() {
+        let (s, _) = screen(20, 3, b"");
+        let lines: Vec<String> = (1..=10).map(|i| format!("line {i}")).collect();
+        s.feed(lines.join("\r\n").into_bytes());
+        // Without history, only the screen.
+        let (copy, _) = screen(20, 3, &snapshot_of(&s, 0).await);
+        assert_eq!(
+            copy.read(None, ReadFormat::Text).await.unwrap().text,
+            "line 8\nline 9\nline 10"
+        );
+        // With it, the lines above the screen come first, as many as asked for.
+        let (copy, _) = screen(20, 3, &snapshot_of(&s, 4).await);
+        let r = copy.read(None, ReadFormat::Text).await.unwrap();
+        assert_eq!(r.text, lines[3..].join("\n"));
+        assert_eq!((r.cursor.x, r.cursor.y), (7, 2));
+        // More than there is brings all of it.
+        let (copy, _) = screen(20, 3, &snapshot_of(&s, 1000).await);
+        assert_eq!(
+            copy.read(None, ReadFormat::Text).await.unwrap().text,
+            lines.join("\n")
+        );
+    }
+
+    #[tokio::test]
+    async fn snapshots_draw_the_screen_where_it_is() {
+        // Blank rows under the cursor: what is typed next lands right after the text.
+        let (s, _) = screen(20, 5, b"");
+        s.feed(b"a\r\nb\r\nc\r\nd\r\ne\r\nf\r\ng\x1b[H\x1b[2Jtop".to_vec());
+        for history in [0, 100] {
+            let (copy, _) = screen(20, 5, &snapshot_of(&s, history).await);
+            copy.feed(b"!".to_vec());
+            let r = copy.read(None, ReadFormat::Text).await.unwrap();
+            assert_eq!(
+                r.text.lines().last(),
+                Some("top!"),
+                "history {history}: {:?}",
+                r.text
+            );
+            assert_eq!((r.cursor.x, r.cursor.y), (4, 0));
+        }
+        // A program using the whole screen: nothing above it.
+        let (s, _) = screen(20, 3, b"");
+        s.feed(b"1\r\n2\r\n3\r\n4\r\n5\x1b[?1049h\x1b[Hfull".to_vec());
+        let (copy, _) = screen(20, 3, &snapshot_of(&s, 100).await);
+        copy.feed(b"!".to_vec());
+        assert_eq!(
+            copy.read(None, ReadFormat::Text).await.unwrap().text,
+            "full!"
+        );
     }
 
     #[tokio::test]

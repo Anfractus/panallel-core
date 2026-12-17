@@ -12,7 +12,7 @@ diptych-core is built by [Anfractus](https://github.com/Anfractus).
 
 ## Highlights
 
-- **Persistent terminals.** Programs keep running when you close the window. Reattach from any client and see the screen exactly as it was.
+- **Persistent terminals.** Programs keep running when you close the window. Reattach from any client and see the screen exactly as it was, with everything it printed before to scroll back through.
 - **Survives restarts and updates.** A tiny holder process owns every terminal, so the engine can crash, restart or upgrade without killing a single program.
 - **Back after a reboot.** Restart your computer and your terminals are there again: shells reopen in their folders, and programs that asked to come back wait for one key to run again.
 - **Your agents, on your servers.** Add your own server or VPS over SSH and run agents there. They keep working while your laptop is closed.

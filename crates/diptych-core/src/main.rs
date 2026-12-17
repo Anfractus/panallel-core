@@ -1108,6 +1108,9 @@ enum Outcome {
     Lost,
 }
 
+/// Lines of a terminal's history brought into this terminal's scrollback on attach.
+const ATTACH_HISTORY: u32 = 10_000;
+
 /// Attaches this terminal to a diptych-core terminal until detach or exit.
 async fn attach_session(
     paths: &Paths,
@@ -1124,6 +1127,7 @@ async fn attach_session(
                 id: id.to_owned(),
                 cols: Some(size.0),
                 rows: Some(size.1),
+                history: Some(ATTACH_HISTORY),
             },
         )
         .await;
