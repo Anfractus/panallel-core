@@ -2,7 +2,7 @@
 
 **Terminals that keep running.**
 
-diptych-core is the terminal engine behind [Diptych](https://github.com/Anfractus/diptych). It runs your shells, programs and coding agents in terminals that outlive the window that opened them. Close the app, restart it, even update the engine itself: your programs keep running, and you pick up exactly where you left off.
+diptych-core is the terminal engine behind [Diptych](https://github.com/Anfractus/diptych), written in Rust. It runs your shells, programs and coding agents in terminals that outlive the window that opened them. Close the app, restart it, even update the engine itself: your programs keep running, and you pick up exactly where you left off.
 
 It draws nothing on its own. Diptych and any other client connect to it through a small local API, so you can build your own tools on top of it too.
 
