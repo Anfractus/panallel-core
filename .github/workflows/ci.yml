@@ -68,3 +68,47 @@ jobs:
       - name: Show the SSH server's log
         if: failure() && runner.os != 'Windows'
         run: cat "$RUNNER_TEMP/sshd/sshd.log" || true
+
+  # The install scripts, against the latest release.
+  install:
+    name: install (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install and update with install.sh
+        if: runner.os != 'Windows'
+        run: |
+          dir="$RUNNER_TEMP/dc"
+          DIPTYCH_CORE_INSTALL_DIR="$dir" sh install.sh
+          "$dir/diptych-core" --version
+          DIPTYCH_CORE_INSTALL_DIR="$dir" sh install.sh | tee "$RUNNER_TEMP/again.txt"
+          grep -q '^Updated to diptych-core ' "$RUNNER_TEMP/again.txt"
+      - name: Install with install.ps1 in Windows PowerShell
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP 'dc'
+          $env:DIPTYCH_CORE_INSTALL_DIR = $dir
+          Get-Content -Raw install.ps1 | Invoke-Expression
+          & (Join-Path $dir 'diptych-core.exe') --version
+          if ($LASTEXITCODE -ne 0) { throw 'diptych-core did not run' }
+          $key = Get-Item 'HKCU:\Environment'
+          $saved = $key.GetValue('Path', '', 'DoNotExpandEnvironmentNames')
+          if (@($saved -split ';') -notcontains $dir) { throw 'The folder is not on the user PATH' }
+          if ($key.GetValueKind('Path') -ne 'ExpandString') { throw 'The user PATH lost its kind' }
+      - name: Update with install.ps1 in PowerShell 7, leaving PATH alone
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP 'dc'
+          $env:DIPTYCH_CORE_INSTALL_DIR = $dir
+          $env:DIPTYCH_CORE_NO_PATH = '1'
+          $before = (Get-Item 'HKCU:\Environment').GetValue('Path', '', 'DoNotExpandEnvironmentNames')
+          $out = & { Get-Content -Raw install.ps1 | Invoke-Expression } 6>&1 | Out-String
+          $out
+          if ($out -notmatch 'Updated to diptych-core ') { throw 'It did not update' }
+          if ((Get-Item 'HKCU:\Environment').GetValue('Path', '', 'DoNotExpandEnvironmentNames') -ne $before) { throw 'PATH changed' }

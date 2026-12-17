@@ -8,7 +8,7 @@ It draws nothing on its own. Diptych and any other client connect to it through 
 
 diptych-core is built by [Anfractus](https://github.com/Anfractus).
 
-> **Status:** early preview. Persistent terminals, status reports, terminals that come back after a reboot, terminals on your own servers over SSH, and commands, files and folder watching on every machine work today on Windows, macOS and Linux. Diptych browses files with them, and diffs are next. Star or watch the repository to follow along.
+> **Status:** early preview. Persistent terminals, status reports, terminals that come back after a reboot, terminals on your own servers over SSH, and commands, files and folder watching on every machine work today on Windows, macOS and Linux. Diptych browses files and changes with them. Star or watch the repository to follow along.
 
 ## Highlights
 
@@ -25,13 +25,33 @@ diptych-core is built by [Anfractus](https://github.com/Anfractus).
 
 ## Install
 
-Download diptych-core for your system from the
-[latest release](https://github.com/Anfractus/diptych-core/releases/latest) and
-put it on your `PATH` as `diptych-core` (`diptych-core.exe` on Windows):
+On Windows, in PowerShell:
+
+```powershell
+irm https://raw.githubusercontent.com/Anfractus/diptych-core/main/install.ps1 | iex
+```
+
+On macOS and Linux:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Anfractus/diptych-core/main/install.sh | sh
+```
+
+The script downloads the program for your system from the
+[latest release](https://github.com/Anfractus/diptych-core/releases/latest),
+checks it against the release's checksums and puts it in
+`%LOCALAPPDATA%\Programs\diptych-core` (added to your `PATH`) on Windows, or in
+`~/.local/bin` on macOS and Linux. Run it again to update; your terminals keep
+running. Set `DIPTYCH_CORE_INSTALL_DIR` to install somewhere else, and
+`DIPTYCH_CORE_NO_PATH=1` to leave your `PATH` as it is. Diptych's desktop app
+can also install it for you.
+
+To install by hand, download the file for your system and put it on your
+`PATH` as `diptych-core` (`diptych-core.exe` on Windows):
 
 | System | File |
 | --- | --- |
-| Windows (x86_64) | `diptych-core-x86_64-pc-windows-msvc.exe` |
+| Windows (x86_64, and Arm through emulation) | `diptych-core-x86_64-pc-windows-msvc.exe` |
 | macOS (Apple silicon) | `diptych-core-aarch64-apple-darwin` |
 | macOS (Intel) | `diptych-core-x86_64-apple-darwin` |
 | Linux (x86_64), any distribution | `diptych-core-x86_64-unknown-linux-musl` |
@@ -41,6 +61,14 @@ On macOS and Linux, make it executable with `chmod +x`. Every release lists the
 files' SHA-256 checksums in `SHA256SUMS`, and `gh attestation verify <file>
 --repo Anfractus/diptych-core` confirms that a file was built from this
 repository by its release workflow.
+
+The programs are not code-signed yet. A file downloaded with a browser may make
+Windows warn that it doesn't recognize the app; choose **More info**, then
+**Run anyway**. If Windows' Smart App Control is on, it blocks programs that
+are not signed, so diptych-core can't run there for now.
+
+To uninstall, run `diptych-core server stop --all` (this ends your terminals),
+then delete the program and take its folder off your `PATH`.
 
 ## Command line
 
