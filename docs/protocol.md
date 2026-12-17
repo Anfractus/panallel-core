@@ -76,7 +76,7 @@ through, so 3 still means the server there is not running. `diptych-core
 machine ls --json` lists the machines:
 
 ```json
-[{"name": "vps", "destination": "me@vps.example.com", "system": {"os": "linux", "arch": "x86_64"}, "program": ".local/share/diptych-core/programs/1f3a9c0b7e42/diptych-core", "version": "0.1.0"}]
+[{"name": "vps", "destination": "me@vps.example.com", "system": {"os": "linux", "arch": "x86_64"}, "program": ".local/share/diptych-core/programs/1f3a9c0b7e42/diptych-core", "version": "0.2.0"}]
 ```
 
 diptych-core runs the system's `ssh` program, so the user's SSH
@@ -98,7 +98,7 @@ Each message is one line of JSON-RPC 2.0, ended by `\n`. Requests without an
 
 ```json
 {"jsonrpc":"2.0","id":1,"method":"hello","params":{"client":"my-tool"}}
-{"jsonrpc":"2.0","id":1,"result":{"protocol":1,"version":"0.1.0","pid":4242,"features":["attach","labels","status","events","resume","commands","files","watch","history"]}}
+{"jsonrpc":"2.0","id":1,"result":{"protocol":1,"version":"0.2.0","pid":4242,"features":["attach","labels","status","events","resume","commands","files","watch","history"]}}
 ```
 
 **Compatibility rule.** Within a protocol generation, fields are only added,
